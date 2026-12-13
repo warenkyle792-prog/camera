@@ -23,6 +23,7 @@ import { PageHeader, Card, Badge, Notice, Spinner, Bar } from '../components/ui.
 const MODEL_LABELS = { face: 'Face recognition', pose: 'Body pose', hands: 'Hand gestures' };
 const LAPTOP_DEVICE = 'rada.laptop';
 const PHONE_DEVICE = 'rada.phone';
+const PHONE_CAMERA_NAME = 'PHONE — MOBILE';
 
 /** `rejected` (no template above threshold) and `unknown` are both NOT VERIFIED. */
 function notVerified(identity) {
@@ -55,8 +56,22 @@ export default function LiveVision() {
     Promise.all([api.get('/cameras'), api.get('/settings')])
       .then(([c, s]) => {
         if (!alive) return;
-        setCameras(c.cameras ?? []);
+        let list = c.cameras ?? [];
         setSettings(s.settings ?? {});
+        // Recognition events must record which camera produced them, so both
+        // sources need a persistent record. Create only what is missing.
+        const missing = [
+          { device_id: LAPTOP_DEVICE, camera_name: 'LAPTOP — WEBCAM', location: 'This device', camera_kind: 'webcam' },
+          { device_id: PHONE_DEVICE, camera_name: PHONE_CAMERA_NAME, location: 'Paired phone', camera_kind: 'virtual' },
+        ].filter((m) => !list.some((x) => x.device_id === m.device_id));
+        if (!missing.length) {
+          setCameras(list);
+          return;
+        }
+        Promise.all(missing.map((m) => api.post('/cameras', { ...m, status: 'inactive' }).catch(() => null)))
+          .then(() => api.get('/cameras'))
+          .then((r) => alive && setCameras(r.cameras ?? list))
+          .catch(() => alive && setCameras(list));
       })
       .catch((err) => alive && setFatal(err.message));
 
