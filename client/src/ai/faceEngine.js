@@ -18,9 +18,74 @@ export function faceModelsReady() {
   return modelsLoaded;
 }
 
+/**
+ * tf.js picks its highest-priority backend asynchronously, and any tensor
+ * operation — loading a model performs many — throws
+ * `The highest priority backend 'wasm' has not yet been initialized. Make sure
+ * to await tf.ready() ...` until that initialisation has settled. That is the
+ * exact error face enrolment used to surface.
+ *
+ * `ready()` is awaited first so the already-selected backend gets its chance;
+ * if it still cannot come up we walk the fallbacks explicitly rather than
+ * leaving the engine half-initialised.
+ */
+async function ensureTfReady() {
+  const tf = faceapi.tf;
+  const current = () => {
+    try {
+      return tf.getBackend();
+    } catch {
+      return null;
+    }
+  };
+
+  try {
+    await tf.ready();
+    if (current()) return current();
+  } catch {
+    // the preferred backend failed to start — pick another one below
+  }
+
+  for (const name of ['wasm', 'webgl', 'cpu']) {
+    try {
+      if (await tf.setBackend(name)) {
+        await tf.ready();
+        if (current()) return name;
+      }
+    } catch {
+      // unavailable in this browser — try the next backend
+    }
+  }
+
+  throw new Error('TensorFlow.js could not start any backend (tried wasm, webgl and cpu)');
+}
+
+/**
+ * Point the bundled tf.js at the wasm binaries we ship in `public/tfjs`.
+ *
+ * The face-api bundle carries no CDN URL, so without this the backend resolves
+ * them relative to the built script (`/assets/tfjs-backend-wasm*.wasm`), which
+ * does not exist — the wasm backend could never initialise. The binaries in
+ * `public/tfjs` are the exact 4.22.0 build that `@vladmandic/face-api` bundles.
+ *
+ * Must run before `tf.ready()` / `tf.setBackend()`: afterwards tf.js refuses
+ * to change the path.
+ */
+function configureWasmPaths() {
+  try {
+    faceapi.tf.setWasmPaths('/tfjs/');
+  } catch {
+    // already initialised, or a build without the export — ensureTfReady()
+    // will fall back to another backend
+  }
+}
+
 export function loadFaceModels() {
   if (loadPromise) return loadPromise;
   loadPromise = (async () => {
+    configureWasmPaths();
+    await ensureTfReady();
+
     await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_BASE);
     await faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_BASE);
     await faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_BASE);
