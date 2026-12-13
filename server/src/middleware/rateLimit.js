@@ -27,3 +27,12 @@ export const ingestLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: { code: 'rate_limited', message: 'Event ingestion rate exceeded.' } },
 });
+
+/** Limiter for the public phone-camera pairing claim endpoint. */
+export const pairLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 20,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: { code: 'rate_limited', message: 'Too many pairing attempts. Wait a minute and scan again.' } },
+});

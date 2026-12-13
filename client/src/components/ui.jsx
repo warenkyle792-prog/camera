@@ -1,12 +1,14 @@
+import { forwardRef } from 'react';
 import { Loader2 } from 'lucide-react';
 
-export function Card({ className = '', children, ...rest }) {
+// forwardRef so a Card can be the target of the Fullscreen API.
+export const Card = forwardRef(function Card({ className = '', children, ...rest }, ref) {
   return (
-    <div className={`glass p-5 ${className}`} {...rest}>
+    <div ref={ref} className={`glass p-5 ${className}`} {...rest}>
       {children}
     </div>
   );
-}
+});
 
 export function PageHeader({ title, subtitle, actions }) {
   return (

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Search, Pencil, Trash2, UserPlus, Fingerprint, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Search, Pencil, Trash2, UserPlus, Fingerprint, ChevronLeft, ChevronRight, Image as ImageIcon } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { PageHeader, Card, Badge, Loading, EmptyState, Field, Modal, Notice, Spinner } from '../components/ui.jsx';
+import PhotoUploader from '../components/PhotoUploader.jsx';
 
 const emptyForm = {
   full_name: '',
@@ -33,6 +34,7 @@ export default function Employees() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
+  const [photoFor, setPhotoFor] = useState(null);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -262,6 +264,15 @@ export default function Employees() {
                     </td>
                     <td className="td">
                       <div className="flex justify-end gap-1">
+                        {user?.role !== 'viewer' && (
+                          <button
+                            className="rounded-lg p-2 text-white/45 transition hover:bg-white/10 hover:text-white"
+                            onClick={() => setPhotoFor(r)}
+                            title="Profile photo"
+                          >
+                            <ImageIcon className="h-4 w-4" />
+                          </button>
+                        )}
                         <button className="rounded-lg p-2 text-white/45 transition hover:bg-white/10 hover:text-white" onClick={() => openEdit(r)} title="Edit">
                           <Pencil className="h-4 w-4" />
                         </button>
@@ -379,6 +390,38 @@ export default function Employees() {
           {confirmDelete?.employee_number}), their profile photo and their facial template. Event history is kept with
           the identity removed so reporting stays auditable. This cannot be undone.
         </p>
+      </Modal>
+      <Modal
+        open={Boolean(photoFor)}
+        title="Profile photograph"
+        onClose={() => setPhotoFor(null)}
+        width="max-w-md"
+        footer={
+          <button className="btn-ghost" onClick={() => setPhotoFor(null)} type="button">
+            Close
+          </button>
+        }
+      >
+        {photoFor ? (
+          <div>
+            <div className="mb-3 text-sm text-white/70">
+              <span className="font-medium text-white">{photoFor.full_name}</span>{' '}
+              <span className="font-mono text-xs text-white/40">{photoFor.employee_number}</span>
+            </div>
+            <PhotoUploader
+              employeeId={photoFor.id}
+              existingUrl={photoFor.profile_image ? `/api/employees/${photoFor.id}/photo?t=${photoFor.updated_at}` : null}
+              onSaved={() => {
+                load();
+                api.get('/employees/facets').then(setFacets).catch(() => {});
+              }}
+              onRemoved={() => load()}
+            />
+            <p className="mt-3 text-[11px] leading-relaxed text-white/35">
+              Separate from facial enrolment — saving a photograph does not create a biometric template.
+            </p>
+          </div>
+        ) : null}
       </Modal>
     </div>
   );

@@ -8,6 +8,7 @@ import Overview from './pages/Overview.jsx';
 import LiveVision from './pages/LiveVision.jsx';
 import Employees from './pages/Employees.jsx';
 import Registration from './pages/Registration.jsx';
+import Pair from './pages/Pair.jsx';
 import FaceEnrolment from './pages/FaceEnrolment.jsx';
 import ActivityMonitoring from './pages/ActivityMonitoring.jsx';
 import MovementPredictions from './pages/MovementPredictions.jsx';
@@ -43,6 +44,8 @@ export default function App() {
   return (
     <Routes>
       <Route path="/login" element={user ? <Navigate to="/" replace /> : <Login />} />
+      {/* Phone camera — reached by scanning the laptop's QR code, no sign-in. */}
+      <Route path="/pair" element={<Pair />} />
       <Route path="/" element={<Protected><Overview /></Protected>} />
       <Route path="/live" element={<Protected><LiveVision /></Protected>} />
       <Route path="/employees" element={<Protected><Employees /></Protected>} />

@@ -69,6 +69,7 @@ function newPersonState(id) {
 export class VisionEngine {
   constructor({ video, canvas, onStatus, onPeople }) {
     this.video = video;
+    this.streamOwned = true;
     this.canvas = canvas;
     this.onStatus = onStatus ?? (() => {});
     this.onPeople = onPeople ?? (() => {});
@@ -144,6 +145,7 @@ export class VisionEngine {
 
   async startCamera(deviceId) {
     this.stopCamera();
+    this.streamOwned = true;
     const constraints = {
       audio: false,
       video: deviceId
@@ -177,11 +179,35 @@ export class VisionEngine {
     return true;
   }
 
+  /**
+   * Feed the pipeline from a stream this app does not own — the phone's
+   * WebRTC track. Unlike `startCamera`, stopping the engine must NOT stop
+   * these tracks: they belong to the peer connection.
+   */
+  async attachStream(stream) {
+    this.stopCamera();
+    this.stream = stream;
+    this.streamOwned = false;
+    this.video.srcObject = stream;
+    await new Promise((resolve) => {
+      const onMeta = () => {
+        this.video.removeEventListener('loadedmetadata', onMeta);
+        resolve();
+      };
+      this.video.addEventListener('loadedmetadata', onMeta);
+      if (this.video.readyState >= 1) resolve();
+    });
+    await this.video.play().catch(() => {});
+    this.onStatus({ camera: 'active', ai: this.aiState, fps: 0 });
+    return true;
+  }
+
   stopCamera() {
-    if (this.stream) {
+    if (this.stream && this.streamOwned !== false) {
       for (const track of this.stream.getTracks()) track.stop();
-      this.stream = null;
     }
+    this.stream = null;
+    this.streamOwned = true;
     if (this.video) this.video.srcObject = null;
     this.onStatus({ camera: 'inactive', ai: this.aiState, fps: 0 });
   }

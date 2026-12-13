@@ -1,290 +1,617 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Video, Plus, Pencil, Trash2, CheckCircle2, XCircle, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Camera,
+  Smartphone,
+  Laptop,
+  Monitor,
+  RefreshCw,
+  Maximize2,
+  Minimize2,
+  SwitchCamera,
+  Power,
+  Pencil,
+  Link2Off,
+  QrCode as QrIcon,
+  CheckCircle2,
+} from 'lucide-react';
+import { Badge, Notice, Loading } from '../components/ui.jsx';
+import QrCode from '../components/QrCode.jsx';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
-import { PageHeader, Card, Badge, Loading, EmptyState, Field, Modal, Notice, Spinner } from '../components/ui.jsx';
+import { phoneLink } from '../lib/phoneLink.js';
+import { toggleFullscreen, useIsFullscreen } from '../lib/fullscreen.js';
 
-const empty = { camera_name: '', location: '', camera_kind: 'webcam', width: 640, height: 480, fps: 15, status: 'inactive', device_id: '' };
+const LAPTOP_DEVICE = 'rada.laptop';
+const PHONE_DEVICE = 'rada.phone';
+const PHONE_CAMERA_NAME = 'PHONE — MOBILE';
+const LAPTOP_CAMERA_NAME = 'LAPTOP — WEBCAM';
+
+/** Laptop webcam (Camera 01). Independent from the phone feed (Camera 02). */
+function useLaptopCamera() {
+  const [stream, setStream] = useState(null);
+  const [state, setState] = useState('idle'); // idle | requesting | live | denied | unsupported | error
+  const [error, setError] = useState(null);
+
+  const start = useCallback(async () => {
+    if (state === 'requesting' || state === 'live') return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setState('unsupported');
+      setError('This browser does not expose camera APIs to web pages. Camera 01 is unavailable here.');
+      return;
+    }
+    setState('requesting');
+    setError(null);
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+      setStream(s);
+      setState('live');
+    } catch (err) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+        setState('denied');
+        setError('Camera permission was denied. Allow camera access for this site, then start the camera again.');
+      } else {
+        setState('error');
+        setError(`Camera 01 could not start: ${err.message}`);
+      }
+    }
+  }, [state]);
+
+  const stop = useCallback(() => {
+    setStream((current) => {
+      current?.getTracks().forEach((t) => t.stop());
+      return null;
+    });
+    setState('idle');
+  }, []);
+
+  // Release the hardware whenever the stream is replaced or the page unloads.
+  useEffect(() => {
+    if (!stream) return undefined;
+    return () => stream.getTracks().forEach((t) => t.stop());
+  }, [stream]);
+
+  return { stream, state, error, start, stop };
+}
+
+/** Live feed tile: renders whichever source is active and reports its status. */
+function FeedTile({ stream, fallbackText, statusText, tone, actions, className = '', mirrored = true }) {
+  const boxRef = useRef(null);
+  const videoRef = useRef(null);
+  const fullscreen = useIsFullscreen(boxRef);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.srcObject !== stream) video.srcObject = stream;
+    if (stream) video.play?.().catch(() => {});
+  }, [stream]);
+
+  return (
+    <div
+      ref={boxRef}
+      className={`group relative aspect-[4/3] overflow-hidden rounded-xl border border-white/[0.07] bg-ink-900/40 ${className}`}
+    >
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        muted
+        className={`h-full w-full object-cover ${mirrored ? '-scale-x-100' : ''}`}
+      />
+      {!stream ? (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center">
+          <Camera className="h-6 w-6 text-white/20" />
+          <p className="text-xs leading-relaxed text-white/40">{fallbackText}</p>
+        </div>
+      ) : null}
+      <div className="absolute left-2 top-2 flex items-center gap-1.5 rounded-lg bg-black/55 px-2 py-1 text-[10px] backdrop-blur">
+        <span className={`h-1.5 w-1.5 rounded-full ${tone === 'success' ? 'bg-emerald-400' : tone === 'warn' ? 'bg-amber-400' : 'bg-white/40'} ${stream && tone === 'success' ? 'animate-pulse-dot' : ''}`} />
+        <span className="text-white/80">{statusText}</span>
+      </div>
+      <div className="absolute right-2 top-2 flex items-center gap-1">
+        <button
+          type="button"
+          className="rounded-lg border border-white/10 bg-black/50 p-1.5 text-white/70 backdrop-blur hover:bg-black/70 hover:text-white"
+          title={fullscreen ? 'Exit fullscreen (Esc)' : 'Enter fullscreen'}
+          onClick={() => toggleFullscreen(boxRef.current)}
+        >
+          {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+        </button>
+      </div>
+      {actions ? <div className="absolute bottom-2 right-2 flex items-center gap-1.5">{actions}</div> : null}
+    </div>
+  );
+}
 
 export default function Cameras() {
   const { user } = useAuth();
-  const [rows, setRows] = useState(null);
-  const [editing, setEditing] = useState(null);
-  const [form, setForm] = useState(empty);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const [devices, setDevices] = useState([]);
-  const [testing, setTesting] = useState(null);
-  const [testResult, setTestResult] = useState(null);
-  const [confirmDelete, setConfirmDelete] = useState(null);
+  const canOperate = user?.role !== 'viewer';
 
-  const load = useCallback(() => {
-    api
-      .get('/cameras')
-      .then((res) => {
-        setRows(res.cameras);
-        setError(null);
-      })
-      .catch((err) => setError(err.message));
+  const [cameras, setCameras] = useState([]);
+  const [loadError, setLoadError] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  const [mainId, setMainId] = useState(null); // database id of the camera shown large
+  const [renaming, setRenaming] = useState(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [busyId, setBusyId] = useState(null);
+  const [notice, setNotice] = useState(null);
+
+  const [pairing, setPairing] = useState(null);
+  const [countdown, setCountdown] = useState(0);
+  const [phoneError, setPhoneError] = useState(null);
+  const [phone, setPhone] = useState(() => phoneLink.getState());
+
+  const laptop = useLaptopCamera();
+  const ensuredRef = useRef(false);
+
+  /* ---------------- data ---------------- */
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await api.get('/cameras');
+      setCameras(res.cameras ?? []);
+    } catch (err) {
+      setLoadError(err.message);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  useEffect(() => load(), [load]);
+  useEffect(() => {
+    load();
+  }, [load]);
 
-  async function enumerate() {
-    try {
-      const list = await navigator.mediaDevices.enumerateDevices();
-      const cams = list.filter((d) => d.kind === 'videoinput');
-      setDevices(cams);
-      return cams;
-    } catch (err) {
-      setError(`Could not list devices: ${err.message}`);
-      return [];
+  // Camera 01 and Camera 02 need persistent records so recognition events and
+  // phone sessions can reference them. Create them once, only if missing.
+  useEffect(() => {
+    if (!canOperate || ensuredRef.current || loading) return;
+    if (cameras.some((c) => c.device_id === LAPTOP_DEVICE)) {
+      ensuredRef.current = true;
+      return;
     }
-  }
+    ensuredRef.current = true;
+    api
+      .post('/cameras', {
+        camera_name: LAPTOP_CAMERA_NAME,
+        location: 'This device',
+        device_id: LAPTOP_DEVICE,
+        camera_kind: 'webcam',
+        status: 'inactive',
+      })
+      .then(() => api.get('/cameras'))
+      .then((res) => setCameras(res.cameras ?? []))
+      .catch(() => {});
+  }, [canOperate, loading, cameras]);
 
-  async function testCamera() {
-    setTesting(true);
-    setTestResult(null);
+  useEffect(() => {
+    if (loading) return;
+    if (!mainId && cameras.length) {
+      const preferred = cameras.find((c) => c.device_id === LAPTOP_DEVICE) || cameras[0];
+      setMainId(preferred.id);
+    }
+  }, [cameras, mainId, loading]);
+
+  /* ---------------- phone pairing ---------------- */
+
+  useEffect(() => phoneLink.subscribe(setPhone), []);
+
+  const beginPairing = useCallback(async () => {
+    setPhoneError(null);
+    setNotice(null);
     try {
-      const cams = await enumerate();
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      const track = stream.getVideoTracks()[0];
-      const settings = track.getSettings();
-      const info = {
-        ok: true,
-        label: track.label || 'Camera',
-        width: settings.width,
-        height: settings.height,
-        fps: settings.frameRate,
-        devices: cams.length,
-      };
-      stream.getTracks().forEach((t) => t.stop());
-      setTestResult(info);
+      const res = await phoneLink.createPairing();
+      setPairing(res);
     } catch (err) {
-      setTestResult({ ok: false, message: err.name === 'NotAllowedError' ? 'Permission denied.' : err.message });
+      setPhoneError(err.message);
+      setPairing(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!pairing) return undefined;
+    const update = () => {
+      const left = Math.max(0, Math.ceil((Date.parse(pairing.expires_at) - Date.now()) / 1000));
+      setCountdown(left);
+      if (left <= 0) setPairing(null);
+    };
+    update();
+    const id = setInterval(update, 1000);
+    return () => clearInterval(id);
+  }, [pairing]);
+
+  useEffect(() => {
+    if (phone.session && phone.status !== 'ended') setPairing(null);
+  }, [phone.session, phone.status]);
+
+  /* ---------------- actions ---------------- */
+
+  async function patchCamera(id, body, successMessage) {
+    setBusyId(id);
+    setNotice(null);
+    try {
+      await api.patch(`/cameras/${id}`, body);
+      setNotice({ tone: 'success', text: successMessage });
+      await load();
+    } catch (err) {
+      setNotice({ tone: 'danger', text: err.message });
     } finally {
-      setTesting(false);
+      setBusyId(null);
+      setRenaming(null);
     }
   }
 
-  async function save(e) {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
+  async function disconnectPhone() {
+    setNotice(null);
     try {
-      const payload = { ...form };
-      if (!payload.device_id) delete payload.device_id;
-      if (editing === 'new') await api.post('/cameras', payload);
-      else await api.patch(`/cameras/${editing.id}`, payload);
-      setEditing(null);
-      load();
+      await phoneLink.end();
+      setNotice({ tone: 'success', text: 'Phone camera disconnected and the session ended.' });
     } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusy(false);
+      setNotice({ tone: 'danger', text: err.message });
     }
   }
 
-  async function remove(row) {
-    setBusy(true);
-    try {
-      await api.del(`/cameras/${row.id}`);
-      setConfirmDelete(null);
-      load();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusy(false);
+  const main = cameras.find((c) => c.id === mainId) || null;
+  const mainIsPhone = main?.device_id === PHONE_DEVICE;
+  const mainIsLaptop = !main || main.device_id === LAPTOP_DEVICE;
+  const side = cameras.find((c) => c.id !== mainId && (c.device_id === LAPTOP_DEVICE || c.device_id === PHONE_DEVICE)) || null;
+
+  const laptopStream = laptop.stream;
+  const phoneStream = phone.status === 'connected' ? phone.stream : null;
+
+  const mainStream = mainIsPhone ? phoneStream : mainIsLaptop ? laptopStream : null;
+  const sideStream = side?.device_id === PHONE_DEVICE ? phoneStream : side?.device_id === LAPTOP_DEVICE ? laptopStream : null;
+
+  const statusFor = (cam) => {
+    if (cam?.device_id === PHONE_DEVICE) {
+      if (phone.status === 'connected') return { text: 'LIVE — CONNECTED', tone: 'success' };
+      if (phone.status === 'pairing') return { text: 'WAITING TO PAIR', tone: 'warn' };
+      if (phone.status === 'connecting') return { text: 'CONNECTING', tone: 'info' };
+      return { text: 'NOT PAIRED', tone: 'neutral' };
     }
+    if (cam?.device_id === LAPTOP_DEVICE) {
+      if (laptop.state === 'live') return { text: 'LIVE — CONNECTED', tone: 'success' };
+      if (laptop.state === 'requesting') return { text: 'STARTING…', tone: 'warn' };
+      return { text: cam.status === 'active' ? 'STANDBY' : 'INACTIVE', tone: cam.status === 'active' ? 'info' : 'neutral' };
+    }
+    return cam?.status === 'active' ? { text: 'ACTIVE', tone: 'info' } : { text: 'INACTIVE', tone: 'neutral' };
+  };
+
+  function switchMainView() {
+    if (!side) return;
+    setMainId(side.id);
   }
 
-  async function toggle(row) {
-    try {
-      await api.patch(`/cameras/${row.id}`, { status: row.status === 'active' ? 'inactive' : 'active' });
-      load();
-    } catch (err) {
-      setError(err.message);
-    }
-  }
+  if (loading && !cameras.length) return <Loading />;
 
   return (
-    <div className="animate-fade-up">
-      <PageHeader
-        title="Cameras"
-        subtitle="Laptop webcam, USB cameras and multi-camera configurations — each with a unique ID and status."
-        actions={
-          <>
-            <button className="btn-ghost" onClick={testCamera} disabled={testing}>
-              {testing ? <Spinner /> : <CheckCircle2 className="h-4 w-4" />} Test camera
-            </button>
-            <button className="btn-primary" onClick={() => { setEditing('new'); setForm(empty); setError(null); }}>
-              <Plus className="h-4 w-4" /> Add camera
-            </button>
-          </>
-        }
-      />
-
-      {error ? <div className="mb-4"><Notice tone="danger">{error}</Notice></div> : null}
-      {testResult ? (
-        <div className="mb-4">
-          <Notice tone={testResult.ok ? 'success' : 'danger'}>
-            {testResult.ok ? (
-              <>
-                Camera works — <span className="font-medium">{testResult.label}</span> at {testResult.width}×
-                {testResult.height} @ {Math.round(testResult.fps ?? 0)} fps, {testResult.devices} device(s) detected.
-              </>
-            ) : (
-              <>Camera test failed: {testResult.message}</>
-            )}
-          </Notice>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <div className="font-display text-xl font-semibold tracking-tight">Camera Monitoring</div>
+          <p className="mt-1 text-sm text-white/45">
+            Two independent sources: the laptop webcam and a phone paired over WebRTC.
+          </p>
         </div>
-      ) : null}
-
-      {!rows ? (
-        <Loading label="Loading cameras…" />
-      ) : rows.length === 0 ? (
-        <EmptyState
-          title="No cameras configured"
-          description="Add your laptop webcam so Live Vision can attribute events to a named camera."
-          action={
-            <button className="btn-primary mt-2" onClick={() => { setEditing('new'); setForm(empty); }}>
-              Add laptop webcam
-            </button>
-          }
-        />
-      ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {rows.map((c) => (
-            <Card key={c.id} className="flex flex-col">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-electric-500/12 text-electric-400 ring-1 ring-electric-500/30">
-                    <Video className="h-5 w-5" strokeWidth={1.75} />
-                  </div>
-                  <div>
-                    <div className="font-display text-sm font-semibold text-white">{c.camera_name}</div>
-                    <div className="font-mono text-[10px] text-white/35">{c.id.slice(0, 8)}…</div>
-                  </div>
-                </div>
-                <Badge tone={c.status === 'active' ? 'success' : c.status === 'error' ? 'danger' : 'neutral'}>{c.status}</Badge>
-              </div>
-
-              <dl className="mt-4 space-y-1.5 text-xs">
-                <div className="flex justify-between"><dt className="text-white/40">Kind</dt><dd className="text-white/75">{c.camera_kind}</dd></div>
-                <div className="flex justify-between"><dt className="text-white/40">Location</dt><dd className="text-white/75">{c.location || '—'}</dd></div>
-                <div className="flex justify-between"><dt className="text-white/40">Resolution</dt><dd className="font-mono text-white/75">{c.width}×{c.height}</dd></div>
-                <div className="flex justify-between"><dt className="text-white/40">Frame rate</dt><dd className="font-mono text-white/75">{c.fps} fps</dd></div>
-                <div className="flex justify-between"><dt className="text-white/40">Created</dt><dd className="text-white/75">{new Date(c.created_at).toLocaleDateString()}</dd></div>
-              </dl>
-
-              <div className="mt-4 flex gap-2 border-t border-white/[0.07] pt-4">
-                <button className="btn-ghost flex-1 !py-2 !text-xs" onClick={() => toggle(c)}>
-                  {c.status === 'active' ? <XCircle className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                  {c.status === 'active' ? 'Deactivate' : 'Activate'}
-                </button>
-                <button className="btn-ghost !px-3 !py-2" onClick={() => { setEditing(c); setForm({ ...c }); }} title="Edit">
-                  <Pencil className="h-3.5 w-3.5" />
-                </button>
-                {user?.role === 'admin' && (
-                  <button className="btn-danger !px-3 !py-2" onClick={() => setConfirmDelete(c)} title="Delete">
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-            </Card>
-          ))}
+        <div className="flex items-center gap-2">
+          <Badge tone={phone.status === 'connected' ? 'success' : phone.status === 'pairing' ? 'warn' : 'neutral'}>
+            {phone.status === 'connected' ? 'PHONE 02 LIVE' : phone.status === 'pairing' ? 'PAIRING' : 'PHONE 02 OFFLINE'}
+          </Badge>
+          <button className="btn-ghost" onClick={load} disabled={loading}>
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> Refresh
+          </button>
         </div>
-      )}
-
-      <div className="mt-4">
-        <Card className="p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <span className="label">Detected browser devices</span>
-            <button className="btn-ghost !py-1.5 !text-xs" onClick={enumerate}>
-              <RefreshCw className="h-3.5 w-3.5" /> Refresh
-            </button>
-          </div>
-          {devices.length === 0 ? (
-            <p className="text-xs text-white/35">No devices listed yet — click Refresh (browsers only reveal labels after permission is granted).</p>
-          ) : (
-            <ul className="space-y-2">
-              {devices.map((d, i) => (
-                <li key={d.deviceId || i} className="flex items-center justify-between rounded-lg border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-xs">
-                  <span className="truncate text-white/75">{d.label || `Camera ${i + 1}`}</span>
-                  <span className="font-mono text-white/35">{(d.deviceId || 'default').slice(0, 14)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
       </div>
 
-      <Modal
-        open={Boolean(editing)}
-        title={editing === 'new' ? 'Add camera' : 'Edit camera'}
-        onClose={() => setEditing(null)}
-        footer={
-          <>
-            <button className="btn-ghost" onClick={() => setEditing(null)} type="button">Cancel</button>
-            <button className="btn-primary" form="camera-form" disabled={busy}>{busy ? <Spinner /> : null} Save</button>
-          </>
-        }
-      >
-        <form id="camera-form" onSubmit={save} className="grid gap-4 md:grid-cols-2">
-          <Field label="Camera name *">
-            <input className="field" required minLength={2} value={form.camera_name} onChange={(e) => setForm({ ...form, camera_name: e.target.value })} placeholder="Laptop Webcam" />
-          </Field>
-          <Field label="Kind">
-            <select className="field" value={form.camera_kind} onChange={(e) => setForm({ ...form, camera_kind: e.target.value })}>
-              <option value="webcam">webcam</option>
-              <option value="usb">usb</option>
-              <option value="ip">ip</option>
-              <option value="virtual">virtual</option>
-            </select>
-          </Field>
-          <Field label="Location">
-            <input className="field" value={form.location ?? ''} onChange={(e) => setForm({ ...form, location: e.target.value })} placeholder="Reception" />
-          </Field>
-          <Field label="Browser device ID" hint="Leave blank to use the default camera.">
-            <input className="field font-mono !text-[11px]" value={form.device_id ?? ''} onChange={(e) => setForm({ ...form, device_id: e.target.value })} placeholder="auto" />
-          </Field>
-          <Field label="Width">
-            <input className="field" type="number" min={160} max={3840} value={form.width} onChange={(e) => setForm({ ...form, width: Number(e.target.value) })} />
-          </Field>
-          <Field label="Height">
-            <input className="field" type="number" min={120} max={2160} value={form.height} onChange={(e) => setForm({ ...form, height: Number(e.target.value) })} />
-          </Field>
-          <Field label="Frame rate">
-            <input className="field" type="number" min={1} max={60} value={form.fps} onChange={(e) => setForm({ ...form, fps: Number(e.target.value) })} />
-          </Field>
-          <Field label="Status">
-            <select className="field" value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
-              <option value="inactive">inactive</option>
-              <option value="active">active</option>
-              <option value="error">error</option>
-            </select>
-          </Field>
-        </form>
-      </Modal>
+      {notice ? <Notice tone={notice.tone} onDismiss={() => setNotice(null)}>{notice.text}</Notice> : null}
+      {loadError ? <Notice tone="danger" onDismiss={() => setLoadError(null)}>Could not load cameras: {loadError}</Notice> : null}
 
-      <Modal
-        open={Boolean(confirmDelete)}
-        title="Delete camera"
-        onClose={() => setConfirmDelete(null)}
-        footer={
-          <>
-            <button className="btn-ghost" onClick={() => setConfirmDelete(null)}>Cancel</button>
-            <button className="btn-danger" onClick={() => remove(confirmDelete)} disabled={busy}>
-              {busy ? <Spinner /> : null} Delete
+      {/* ---------------- PHONE CAMERA ---------------- */}
+      <section className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Smartphone className="h-4.5 w-4.5 text-electric-300" />
+            <div>
+              <h2 className="text-sm font-semibold tracking-wide">PHONE CAMERA</h2>
+              <p className="text-xs text-white/40">Camera 02 — paired over WebRTC on the same network.</p>
+            </div>
+          </div>
+          {phone.session && phone.status !== 'ended' ? (
+            <button className="btn-danger" onClick={disconnectPhone}>
+              <Link2Off className="h-4 w-4" /> Disconnect device
             </button>
-          </>
-        }
-      >
-        <p className="text-sm text-white/70">
-          Remove <span className="font-medium text-white">{confirmDelete?.camera_name}</span>? Historical events keep a
-          null camera reference so existing reports stay intact.
-        </p>
-      </Modal>
+          ) : null}
+        </div>
+
+        {phoneError ? <Notice tone="danger" onDismiss={() => setPhoneError(null)}>{phoneError}</Notice> : null}
+
+        {phone.session && phone.status !== 'ended' ? (
+          <div className="grid gap-4 lg:grid-cols-[1fr_260px]">
+            <div className="space-y-3">
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-sm sm:grid-cols-3">
+                <div>
+                  <dt className="text-[11px] uppercase tracking-wider text-white/35">Session</dt>
+                  <dd className="truncate font-mono text-xs text-white/70">{phone.session.id.slice(0, 8)}</dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase tracking-wider text-white/35">Status</dt>
+                  <dd className="text-white/70">
+                    {phone.status === 'connected' ? 'Streaming' : phone.status === 'pairing' ? 'Waiting for scan' : phone.status}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase tracking-wider text-white/35">Last seen</dt>
+                  <dd className="text-white/70">
+                    {phone.session.last_seen_at
+                      ? `${Math.max(0, Math.round((Date.now() - Date.parse(phone.session.last_seen_at)) / 1000))}s ago`
+                      : '—'}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase tracking-wider text-white/35">Battery</dt>
+                  <dd className="text-white/70">{phone.session.battery != null ? `${phone.session.battery}%` : '—'}</dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase tracking-wider text-white/35">Network</dt>
+                  <dd className="text-white/70">{phone.session.network || '—'}</dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase tracking-wider text-white/35">Resolution</dt>
+                  <dd className="text-white/70">{phone.session.resolution || '—'}</dd>
+                </div>
+              </dl>
+
+              {phone.status === 'pairing' ? (
+                <div className="rounded-xl border border-electric-400/25 bg-electric-500/10 px-4 py-3 text-xs text-electric-200">
+                  Waiting for the phone to scan — {countdown}s left before this pairing code expires.
+                </div>
+              ) : null}
+              {phone.status === 'error' ? (
+                <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-200">
+                  {phone.error}
+                </div>
+              ) : null}
+            </div>
+
+            {phone.status === 'pairing' && !pairing?.pairing_token ? (
+              <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/10 px-4 py-6 text-center">
+                <p className="text-xs text-white/55">This pairing code is no longer on screen.</p>
+                {canOperate ? (
+                  <button className="btn-ghost !py-1.5 !text-xs" onClick={beginPairing}>
+                    Generate a new code
+                  </button>
+                ) : null}
+              </div>
+            ) : phone.status === 'pairing' ? (
+              <div className="flex flex-col items-center gap-2">
+                <QrCode value={`${window.location.origin}/pair?t=${pairing.pairing_token}`} size={220} />
+                <p className="text-center text-[11px] leading-relaxed text-white/45">
+                  Scan with the phone camera to open the Camera 02 page.
+                </p>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/10 px-4 py-6 text-center">
+                <CheckCircle2 className="h-6 w-6 text-emerald-400" />
+                <p className="text-xs text-white/55">
+                  {phone.status === 'connected' ? 'Phone camera is streaming.' : 'Device paired.'}
+                </p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="flex h-28 w-28 shrink-0 items-center justify-center rounded-xl border border-dashed border-white/12">
+              <QrIcon className="h-8 w-8 text-white/20" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-sm text-white/55">
+                Generate a short-lived pairing code, scan it with the phone, and Camera 02 connects over WebRTC.
+                The video stays on your network — only the handshake travels through the API.
+              </p>
+              {canOperate ? (
+                <button className="btn-primary mt-3" onClick={beginPairing}>
+                  <QrIcon className="h-4 w-4" /> Generate QR code
+                </button>
+              ) : (
+                <p className="mt-3 text-xs text-white/35">An operator or admin can generate pairing codes.</p>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* ---------------- MONITORING ---------------- */}
+      <div className="grid gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="text-[11px] uppercase tracking-wider text-white/40" htmlFor="main-cam">
+              Main view
+            </label>
+            <select
+              id="main-cam"
+              className="field !w-auto !py-1.5 text-sm"
+              value={mainId ?? ''}
+              onChange={(e) => setMainId(e.target.value || null)}
+            >
+              {cameras.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.camera_name}
+                </option>
+              ))}
+            </select>
+            <button className="btn-ghost !py-1.5 !text-xs" onClick={switchMainView} disabled={!side}>
+              <SwitchCamera className="h-3.5 w-3.5" /> Switch main view
+            </button>
+          </div>
+
+          <FeedTile
+            stream={mainStream}
+            fallbackText={
+              mainIsLaptop
+                ? laptop.state === 'denied' || laptop.state === 'unsupported'
+                  ? laptop.error
+                  : 'Camera 01 is off. Press Start camera below.'
+                : mainIsPhone
+                  ? phone.status === 'connected'
+                    ? 'Camera 02 is paired but not streaming yet.'
+                    : 'No phone is paired. Generate a QR code above.'
+                  : 'This device is registered but has no live stream connected.'
+            }
+            statusText={
+              mainStream
+                ? `${main?.camera_name ?? 'CAMERA'} — LIVE`
+                : `${main?.camera_name ?? 'CAMERA'} — ${statusFor(main).text}`
+            }
+            tone={mainStream ? 'success' : statusFor(main).tone === 'warn' ? 'warn' : 'neutral'}
+            mirrored={!mainIsPhone}
+            actions={
+              mainIsLaptop ? (
+                laptop.state === 'live' ? (
+                  <button className="btn-danger !px-2.5 !py-1 !text-[11px]" onClick={laptop.stop}>
+                    Stop
+                  </button>
+                ) : (
+                  <button className="btn-primary !px-2.5 !py-1 !text-[11px]" onClick={laptop.start} disabled={laptop.state === 'requesting'}>
+                    {laptop.state === 'requesting' ? 'Starting…' : 'Start camera'}
+                  </button>
+                )
+              ) : null
+            }
+          />
+
+          {laptop.error && mainIsLaptop ? <Notice tone="danger">{laptop.error}</Notice> : null}
+
+          {side ? (
+            <div>
+              <div className="mb-2 flex items-center gap-2">
+                <span className="text-[11px] uppercase tracking-wider text-white/40">Second feed</span>
+                <Badge tone={sideStream ? 'success' : 'neutral'}>{sideStream ? 'LIVE' : 'OFFLINE'}</Badge>
+              </div>
+              <FeedTile
+                stream={sideStream}
+                mirrored={side.device_id !== PHONE_DEVICE}
+                fallbackText={
+                  side.device_id === PHONE_DEVICE
+                    ? 'Pair a phone to see Camera 02 here.'
+                    : 'Camera 01 is off.'
+                }
+                statusText={`${side.camera_name} — ${sideStream ? 'LIVE' : statusFor(side).text}`}
+                tone={sideStream ? 'success' : 'neutral'}
+              />
+            </div>
+          ) : null}
+        </div>
+
+        {/* inventory */}
+        <div className="space-y-3">
+          <h2 className="text-sm font-semibold tracking-wide">Devices</h2>
+          <div className="space-y-2">
+            {cameras.map((cam) => {
+              const st = statusFor(cam);
+              const isRenaming = renaming === cam.id;
+              return (
+                <div key={cam.id} className="rounded-xl border border-white/[0.07] bg-white/[0.03] p-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      {isRenaming ? (
+                        <form
+                          className="flex items-center gap-1.5"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const name = renameValue.trim();
+                            if (name.length < 2) return;
+                            patchCamera(cam.id, { camera_name: name }, 'Camera renamed.');
+                          }}
+                        >
+                          <input
+                            className="field !w-36 !py-1 text-xs"
+                            value={renameValue}
+                            onChange={(e) => setRenameValue(e.target.value)}
+                            maxLength={80}
+                            autoFocus
+                          />
+                          <button className="btn-primary !px-2 !py-1 !text-[11px]" type="submit" disabled={busyId === cam.id}>
+                            Save
+                          </button>
+                          <button className="btn-ghost !px-2 !py-1 !text-[11px]" type="button" onClick={() => setRenaming(null)}>
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="flex items-center gap-1.5">
+                          {cam.device_id === PHONE_DEVICE ? (
+                            <Smartphone className="h-3.5 w-3.5 shrink-0 text-electric-300" />
+                          ) : cam.device_id === LAPTOP_DEVICE ? (
+                            <Laptop className="h-3.5 w-3.5 shrink-0 text-white/50" />
+                          ) : (
+                            <Monitor className="h-3.5 w-3.5 shrink-0 text-white/35" />
+                          )}
+                          <span className="truncate text-sm font-medium text-white/85">{cam.camera_name}</span>
+                        </div>
+                      )}
+                      <div className="mt-1 flex items-center gap-2 text-[11px] text-white/40">
+                        <Badge tone={st.tone}>{st.text}</Badge>
+                        <span className="truncate">{cam.location || cam.camera_kind}</span>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {canOperate && !isRenaming ? (
+                        <>
+                          <button
+                            className="rounded-lg border border-white/10 p-1.5 text-white/55 hover:bg-white/[0.07] hover:text-white"
+                            title="Rename device"
+                            onClick={() => {
+                              setRenaming(cam.id);
+                              setRenameValue(cam.camera_name);
+                            }}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            className="rounded-lg border border-white/10 p-1.5 text-white/55 hover:bg-white/[0.07] hover:text-white disabled:opacity-40"
+                            title={cam.status === 'active' ? 'Deactivate camera' : 'Activate camera'}
+                            disabled={busyId === cam.id}
+                            onClick={() =>
+                              patchCamera(
+                                cam.id,
+                                { status: cam.status === 'active' ? 'inactive' : 'active' },
+                                cam.status === 'active' ? 'Camera deactivated.' : 'Camera activated.'
+                              )
+                            }
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      ) : null}
+                      <button
+                        className="rounded-lg border border-white/10 p-1.5 text-white/55 hover:bg-white/[0.07] hover:text-white"
+                        title="Show this camera in the main view"
+                        onClick={() => setMainId(cam.id)}
+                        disabled={mainId === cam.id}
+                      >
+                        <Camera className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+            {!cameras.length && !loadError ? (
+              <div className="rounded-xl border border-dashed border-white/10 px-4 py-6 text-center text-xs text-white/40">
+                No cameras registered yet.
+              </div>
+            ) : null}
+          </div>
+          {canOperate ? (
+            <p className="text-[11px] leading-relaxed text-white/35">
+              Activating or deactivating a camera changes its record for everyone. It does not by itself start or stop
+              a stream — use the controls on the feed.
+            </p>
+          ) : null}
+        </div>
+      </div>
     </div>
   );
 }

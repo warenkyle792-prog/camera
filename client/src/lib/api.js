@@ -76,9 +76,53 @@ export const api = {
   get: (path, opts) => request(path, { ...opts, method: 'GET' }),
   post: (path, body, opts) => request(path, { ...opts, method: 'POST', body }),
   patch: (path, body, opts) => request(path, { ...opts, method: 'PATCH', body }),
+  put: (path, body, opts) => request(path, { ...opts, method: 'PUT', body }),
   del: (path, opts) => request(path, { ...opts, method: 'DELETE' }),
   raw: (path, opts) => request(path, { ...opts, method: 'GET', raw: true }),
 };
+
+/**
+ * POST JSON with real upload progress. `fetch` cannot report request-body
+ * progress, and photo uploads need a genuine indicator rather than a spinner.
+ * @param {(fraction: number) => void} [onProgress] 0..1
+ */
+export function uploadJson(path, body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api${path}`);
+    const token = getToken();
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Content-Type', 'application/json');
+    if (xhr.upload && onProgress) {
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) onProgress(Math.min(1, e.loaded / e.total));
+      };
+    }
+    xhr.onload = () => {
+      let data = null;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        /* non-JSON body — fall through to the status-based message */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(1);
+        resolve(data);
+        return;
+      }
+      const message = data?.error?.message || `Upload failed (${xhr.status}).`;
+      if (xhr.status === 401 && token) {
+        setToken(null);
+        window.dispatchEvent(new Event('rada:unauthorized'));
+      }
+      reject(new ApiError(message, xhr.status, data?.error?.code));
+    };
+    xhr.onerror = () =>
+      reject(new ApiError('Cannot reach the RADA API server.', 0, 'network_error'));
+    xhr.ontimeout = () => reject(new ApiError('The upload timed out.', 0, 'timeout'));
+    xhr.send(JSON.stringify(body));
+  });
+}
 
 /** Convert a Drive-style file download into a browser download. */
 export function triggerCsvDownload(csv, filename) {

@@ -9,12 +9,20 @@ import {
   Sparkles,
   Camera as CameraIcon,
   AlertTriangle,
+  Maximize2,
+  Minimize2,
+  Laptop,
+  Smartphone,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { VisionEngine } from '../ai/engine.js';
+import { phoneLink } from '../lib/phoneLink.js';
+import { toggleFullscreen, useIsFullscreen } from '../lib/fullscreen.js';
 import { PageHeader, Card, Badge, Notice, Spinner, Bar } from '../components/ui.jsx';
 
 const MODEL_LABELS = { face: 'Face recognition', pose: 'Body pose', hands: 'Hand gestures' };
+const LAPTOP_DEVICE = 'rada.laptop';
+const PHONE_DEVICE = 'rada.phone';
 
 /** `rejected` (no template above threshold) and `unknown` are both NOT VERIFIED. */
 function notVerified(identity) {
@@ -25,9 +33,14 @@ export default function LiveVision() {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const engineRef = useRef(null);
+  const feedRef = useRef(null); // individual feed fullscreen target
+  const dashRef = useRef(null); // whole-dashboard fullscreen target
 
   const [cameras, setCameras] = useState([]);
-  const [cameraId, setCameraId] = useState('');
+  const [source, setSource] = useState('01'); // '01' laptop webcam · '02' paired phone
+  const [deviceId, setDeviceId] = useState(''); // real browser device id for Camera 01
+  const [devices, setDevices] = useState([]);
+  const [phone, setPhone] = useState(() => phoneLink.getState());
   const [status, setStatus] = useState({ camera: 'inactive', ai: 'idle', fps: 0 });
   const [people, setPeople] = useState([]);
   const [models, setModels] = useState({ face: 'idle', pose: 'idle', hands: 'idle' });
@@ -44,12 +57,24 @@ export default function LiveVision() {
         if (!alive) return;
         setCameras(c.cameras ?? []);
         setSettings(s.settings ?? {});
-        const active = (c.cameras ?? []).find((x) => x.status === 'active');
-        if (active) setCameraId(active.id);
       })
       .catch((err) => alive && setFatal(err.message));
+
+    // Real capture devices — labels only appear after permission is granted.
+    const refreshDevices = () => {
+      navigator.mediaDevices
+        ?.enumerateDevices()
+        .then((list) => alive && setDevices(list.filter((d) => d.kind === 'videoinput')))
+        .catch(() => {});
+    };
+    refreshDevices();
+    navigator.mediaDevices?.addEventListener?.('devicechange', refreshDevices);
+
+    const unsub = phoneLink.subscribe(setPhone);
     return () => {
       alive = false;
+      navigator.mediaDevices?.removeEventListener?.('devicechange', refreshDevices);
+      unsub();
     };
   }, []);
 
@@ -69,34 +94,74 @@ export default function LiveVision() {
     return engine;
   }, [engineError]);
 
-  const start = useCallback(async () => {
-    setStarting(true);
-    setFatal(null);
-    try {
-      const engine = ensureEngine();
-      if (settings) {
-        engine.setSettings({
-          'processing.target_fps': settings['processing.target_fps'],
-          'processing.width': settings['processing.width'],
-          'processing.height': settings['processing.height'],
-        });
+  // The database id of whichever camera record owns the current source, so
+  // recognition events always record which camera produced them.
+  const dbIdFor = useCallback(
+    (src) => cameras.find((c) => c.device_id === (src === '01' ? LAPTOP_DEVICE : PHONE_DEVICE))?.id ?? null,
+    [cameras]
+  );
+
+  const startWith = useCallback(
+    async (src) => {
+      setStarting(true);
+      setFatal(null);
+      try {
+        const engine = ensureEngine();
+        if (settings) {
+          engine.setSettings({
+            'processing.target_fps': settings['processing.target_fps'],
+            'processing.width': settings['processing.width'],
+            'processing.height': settings['processing.height'],
+          });
+        }
+        engine.setCameraId(dbIdFor(src));
+        if (engine.modelProgress.face !== 'ready') {
+          await engine.prepare(setModels);
+        }
+        if (src === '02') {
+          const st = phoneLink.getState();
+          if (st.status !== 'connected' || !st.stream) {
+            throw new Error('Camera 02 is not connected. Pair the phone on the Cameras page, then start it there.');
+          }
+          await engine.attachStream(st.stream);
+        } else {
+          await engine.startCamera(deviceId || undefined);
+          navigator.mediaDevices
+            ?.enumerateDevices()
+            .then((list) => setDevices(list.filter((d) => d.kind === 'videoinput')))
+            .catch(() => {});
+        }
+        engine.start();
+      } catch (err) {
+        setFatal(
+          err?.name === 'NotAllowedError'
+            ? 'Camera permission was denied. Allow camera access in your browser and try again.'
+            : err?.message ?? String(err)
+        );
+      } finally {
+        setStarting(false);
       }
-      engine.setCameraId(cameraId || null);
-      if (engine.modelProgress.face !== 'ready') {
-        await engine.prepare(setModels);
-      }
-      await engine.startCamera(cameraId || undefined);
-      engine.start();
-    } catch (err) {
-      setFatal(
-        err?.name === 'NotAllowedError'
-          ? 'Camera permission was denied. Allow camera access in your browser and try again.'
-          : err?.message ?? String(err)
-      );
-    } finally {
-      setStarting(false);
-    }
-  }, [cameraId, ensureEngine, settings]);
+    },
+    [deviceId, dbIdFor, ensureEngine, settings]
+  );
+
+  const start = useCallback(() => startWith(source), [startWith, source]);
+
+  /** Swap between Camera 01 and Camera 02 without reloading the models. */
+  const switchSource = useCallback(
+    async (next) => {
+      if (next === source) return;
+      setSource(next);
+      setFatal(null);
+      setEngineError(null);
+      // Releases only locally-owned tracks; the phone's stream is untouched.
+      engineRef.current?.stopCamera();
+      setPeople([]);
+      setStatus({ camera: 'inactive', ai: 'idle', fps: 0 });
+      await startWith(next);
+    },
+    [source, startWith]
+  );
 
   const stop = useCallback(() => {
     engineRef.current?.stop();
@@ -113,13 +178,16 @@ export default function LiveVision() {
 
   const active = status.camera === 'active';
   const primary = people[0] ?? null;
+  const feedFullscreen = useIsFullscreen(feedRef);
+  const dashFullscreen = useIsFullscreen(dashRef);
+  const phoneReady = phone.status === 'connected' && Boolean(phone.stream);
   // The panel follows the first tracked person, but a gesture from anyone in
   // frame should still be visible — otherwise waves from person 02+ read as
   // "nothing" on screen.
   const gesturer = people.find((p) => p.gesture && p.gesture !== 'None') ?? primary;
 
   return (
-    <div className="animate-fade-up">
+    <div className="animate-fade-up" ref={dashRef}>
       <PageHeader
         title="Live Vision"
         subtitle="Real-time facial recognition, skeleton tracking, gesture and movement analysis."
@@ -128,6 +196,9 @@ export default function LiveVision() {
             <Badge tone={active ? 'success' : 'neutral'}>
               <span className={`h-1.5 w-1.5 rounded-full ${active ? 'animate-pulse-dot bg-emerald-400' : 'bg-white/40'}`} />
               {active ? 'CAMERA ACTIVE' : 'CAMERA INACTIVE'}
+            </Badge>
+            <Badge tone={source === '02' ? 'violet' : 'info'}>
+              {source === '02' ? 'CAMERA 02 — MOBILE' : 'CAMERA 01 — LAPTOP'}
             </Badge>
             {active ? (
               <button className="btn-danger" onClick={stop}>
@@ -138,6 +209,14 @@ export default function LiveVision() {
                 {starting ? <Spinner /> : <Video className="h-4 w-4" />} {starting ? 'Starting…' : 'Start camera'}
               </button>
             )}
+            <button
+              className="btn-ghost"
+              title={dashFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen dashboard'}
+              onClick={() => toggleFullscreen(dashRef.current)}
+            >
+              {dashFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+              {dashFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            </button>
           </>
         }
       />
@@ -147,8 +226,16 @@ export default function LiveVision() {
 
       <div className="mt-4 grid gap-4 xl:grid-cols-[1fr_340px]">
         <div className="space-y-4">
-          <Card className="relative overflow-hidden p-0">
+          <Card className="relative overflow-hidden p-0" ref={feedRef}>
             <div className="relative aspect-video w-full bg-black">
+              <button
+                type="button"
+                className="absolute right-3 top-3 z-10 rounded-lg border border-white/10 bg-black/55 p-2 text-white/75 backdrop-blur hover:bg-black/75 hover:text-white"
+                title={feedFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen this feed'}
+                onClick={() => toggleFullscreen(feedRef.current)}
+              >
+                {feedFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+              </button>
               {/* Not mirrored: overlay geometry is drawn in the same
                   un-flipped coordinate space as the video, so labels stay
                   readable and stay pinned to the right person. */}
@@ -157,13 +244,23 @@ export default function LiveVision() {
               {!active && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-ink-950/85 text-center">
                   <ScanFace className="h-10 w-10 text-electric-500/70" strokeWidth={1.4} />
-                  <p className="text-sm text-white/60">Camera is off</p>
-                  <p className="max-w-sm px-6 text-xs text-white/35">
-                    Start the laptop webcam to begin detecting people, recognising enrolled employees and classifying
-                    their posture and movement.
+                  <p className="text-sm text-white/60">
+                    {source === '02' ? 'Camera 02 is off' : 'Camera 01 is off'}
                   </p>
-                  <button className="btn-primary mt-1" onClick={start} disabled={starting}>
-                    {starting ? <Spinner /> : <Video className="h-4 w-4" />} Activate webcam
+                  <p className="max-w-sm px-6 text-xs text-white/35">
+                    {source === '02'
+                      ? phoneReady
+                        ? 'The paired phone is connected. Start the feed to begin recognising people from Camera 02.'
+                        : 'Pair a phone on the Cameras page to use Camera 02 as a recognition source.'
+                      : 'Start the laptop webcam to begin detecting people, recognising enrolled employees and classifying their posture and movement.'}
+                  </p>
+                  <button
+                    className="btn-primary mt-1"
+                    onClick={start}
+                    disabled={starting || (source === '02' && !phoneReady)}
+                  >
+                    {starting ? <Spinner /> : <Video className="h-4 w-4" />}{' '}
+                    {source === '02' ? 'Activate Camera 02' : 'Activate webcam'}
                   </button>
                 </div>
               )}
@@ -246,14 +343,56 @@ export default function LiveVision() {
               <CameraIcon className="h-3.5 w-3.5 text-electric-400" />
               <span className="label">Camera source</span>
             </div>
-            <select className="field" value={cameraId} onChange={(e) => setCameraId(e.target.value)} disabled={active}>
-              <option value="">Laptop webcam (default)</option>
-              {cameras.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.camera_name} · {c.status}
-                </option>
-              ))}
-            </select>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                className={`btn ${source === '01' ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => switchSource('01')}
+                disabled={starting}
+              >
+                <Laptop className="h-4 w-4" /> Camera 01
+              </button>
+              <button
+                className={`btn ${source === '02' ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => switchSource('02')}
+                disabled={starting}
+                title={phoneReady ? 'Switch to the paired phone' : 'No phone is connected yet'}
+              >
+                <Smartphone className="h-4 w-4" /> Camera 02
+              </button>
+            </div>
+
+            {source === '01' ? (
+              <>
+                <label className="mt-3 block text-[11px] text-white/40" htmlFor="lv-device">
+                  Capture device
+                </label>
+                <select
+                  id="lv-device"
+                  className="field"
+                  value={deviceId}
+                  onChange={(e) => setDeviceId(e.target.value)}
+                  disabled={active}
+                >
+                  <option value="">Default camera</option>
+                  {devices.map((d, i) => (
+                    <option key={d.deviceId || i} value={d.deviceId}>
+                      {d.label || `Camera ${i + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </>
+            ) : (
+              <div className="mt-3 rounded-lg border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-xs text-white/50">
+                {phoneReady
+                  ? `Streaming from ${phone.session?.camera?.camera_name || 'PHONE — MOBILE'} · ${phone.session?.phone_resolution || 'live'}`
+                  : 'No phone connected — pair one on the Cameras page.'}
+              </div>
+            )}
+
+            <div className="mt-3 flex items-center justify-between text-xs">
+              <span className="text-white/45">Source ID</span>
+              <span className="font-mono text-white/70">{dbIdFor(source) ? dbIdFor(source).slice(0, 8) : 'unregistered'}</span>
+            </div>
             <div className="mt-3 flex items-center justify-between text-xs">
               <span className="text-white/45">Processing</span>
               <span className="font-mono text-white/70">

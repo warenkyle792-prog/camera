@@ -248,6 +248,27 @@ router.post('/:id/photo', requireRole('operator'), validate(photoSchema), async 
   }
 });
 
+/** DELETE /api/employees/:id/photo — clears the profile photo (record is kept) */
+router.delete('/:id/photo', requireRole('operator'), async (req, res, next) => {
+  try {
+    const rows = await must(
+      supabase.from('employees').select('id,profile_image').eq('id', req.params.id).limit(1)
+    );
+    if (!rows[0]) throw notFound('Employee not found.');
+    const objectPath = rows[0].profile_image;
+    if (!objectPath) throw notFound('No profile photo on file.');
+
+    const { error } = await supabase.from('employees').update({ profile_image: null }).eq('id', req.params.id);
+    if (error) throw error;
+    await supabase.storage.from('profile-images').remove([objectPath]);
+
+    await audit({ actor: req.user, action: 'employee.photo_remove', targetType: 'employee', targetId: req.params.id, ip: req.ip });
+    res.json({ ok: true, employee: { id: req.params.id, profile_image: null } });
+  } catch (err) {
+    next(err);
+  }
+});
+
 /** GET /api/employees/:id/photo — streams the private image (no public URL) */
 router.get('/:id/photo', async (req, res, next) => {
   try {
