@@ -5,11 +5,11 @@
   "outputDirectory": "client/dist",
   "functions": {
     "api/*.js": {
-      "maxDuration": 60,
-      "memory": 1024
+      "maxDuration": 60
     }
   },
   "rewrites": [
+    { "source": "/api/:path*", "destination": "/api/index?__p=:path*" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }
