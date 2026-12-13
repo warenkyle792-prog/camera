@@ -15,7 +15,10 @@ import {
 import { api } from '../lib/api.js';
 
 const STORAGE_KEY = 'rada.phone.session';
-const POLL_MS = 800;
+// Fast while the handshake is in flight, slow once the stream is established
+// (after that the only inbound message is an explicit end-session).
+const POLL_MS = 700;
+const POLL_SLOW_MS = 4000;
 const HEARTBEAT_MS = 10_000;
 const STUN = [{ urls: 'stun:stun.l.google.com:19302' }];
 const RESOLUTIONS = [
@@ -218,6 +221,14 @@ export default function Pair() {
     pollRef.current = setInterval(tick, POLL_MS);
     tick();
   }, [tick]);
+
+  // Follow the connection state: keep the cadence tight during the handshake
+  // and back off once video is flowing.
+  useEffect(() => {
+    if (!pollRef.current) return;
+    clearInterval(pollRef.current);
+    pollRef.current = setInterval(tick, link === 'connected' ? POLL_SLOW_MS : POLL_MS);
+  }, [link, tick]);
 
   const startHeartbeat = useCallback(() => {
     if (hbRef.current) return;

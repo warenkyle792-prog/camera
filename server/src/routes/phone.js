@@ -5,7 +5,7 @@ import { supabase, must } from '../lib/supabase.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 import { validate, notFound } from '../middleware/validate.js';
 import { audit } from '../lib/audit.js';
-import { pairLimiter } from '../middleware/rateLimit.js';
+import { pairLimiter, signalLimiter } from '../middleware/rateLimit.js';
 
 /**
  * PHONE CAMERA (Camera 02) — pairing and WebRTC signalling.
@@ -259,7 +259,7 @@ router.post('/signal', requireAuth, validate(laptopSignalSchema), async (req, re
 });
 
 /** GET /api/phone/signal?session_id=&after= — phone → laptop. */
-router.get('/signal', requireAuth, async (req, res, next) => {
+router.get('/signal', signalLimiter, requireAuth, async (req, res, next) => {
   try {
     const sessionId = String(req.query.session_id || '');
     if (!sessionId) throw fail(400, 'bad_request', 'session_id is required.');
@@ -393,7 +393,7 @@ router.post('/device/signal', requirePhone, validate(phoneSignalSchema), async (
 });
 
 /** GET /api/phone/device/signal?after= — laptop → phone. */
-router.get('/device/signal', requirePhone, async (req, res, next) => {
+router.get('/device/signal', signalLimiter, requirePhone, async (req, res, next) => {
   try {
     const after = Number(req.query.after) || 0;
     const rows = await must(

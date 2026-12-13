@@ -85,6 +85,7 @@ export default function LiveVision() {
     refreshDevices();
     navigator.mediaDevices?.addEventListener?.('devicechange', refreshDevices);
 
+    phoneLink.refresh();
     const unsub = phoneLink.subscribe(setPhone);
     return () => {
       alive = false;

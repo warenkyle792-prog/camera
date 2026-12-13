@@ -379,6 +379,14 @@ degrading.
 | 6 | Stale QR codes stayed scannable after a new one was generated | pending sessions were never retired | `POST /pair` ends any still-pending session for the phone camera |
 | 7 | `Card` could not be a fullscreen target | function component, `ref` not forwarded | `forwardRef` on `Card` |
 | 8 | Login screen carried a tagline, marketing headline and decorative chips | filler (spec §1) | reduced to the product name and one factual sentence about local processing |
+| 9 | **Camera 02 never rendered anywhere** — Cameras said "paired but not streaming" and Live Vision refused to switch | `phoneLink.getState()` exposed the track as `remoteStream`, while both pages read `phone.stream` | the state now exposes `stream`, which is what every consumer reads |
+| 10 | Reloading the page lost a paired phone (and its long-poll) | `phoneLink.refresh()` was never called on mount | Cameras and Live Vision rehydrate the session on mount |
+| 11 | Enrolling could save employee A's face onto employee B's record | changing the selected employee cleared the photo but not the pending facial samples | employee change now drops samples, quality records, result and any running capture window |
+| 12 | At 5/5 samples "Recapture" was disabled and "Capturing…" hung until a 20 s timer fired | target reached did not close the session, and the timer was never cancelled | reaching the target ends the session at once; the timer is tracked and cleared everywhere; Recapture stays enabled |
+| 13 | The quality reticle landed nowhere near the face | the overlay drew full-frame coordinates while the video is `object-cover` centre-cropped into a 16:9 box | the exact cover transform is reproduced when drawing, and the bitmap re-measures on resize |
+| 14 | Face Enrolment felt sluggish with the camera on | `setLive` fired on every animation frame, re-rendering the whole page ~60×/s | telemetry is published at detection cadence (~8×/s) |
+| 15 | Normal app traffic could rate-limit the camera link to death | both signalling polls shared the 300/min general bucket with every other endpoint | signalling has its own 150/min limiter and is exempt from the general one (verified: 150×401 then 429 on `/phone/signal`, while `/health` stayed at 200 immediately after) |
+| 16 | Slow, chatty handshake | polls ran at a fixed 1 s / 0.8 s forever, so a reconnect took many round-trips and burned serverless time | adaptive cadence — 700 ms during the handshake, 4 s once established |
 
 Every `<button>` in `client/src/pages` and `client/src/components` was scanned: each one
 has an `onClick`, is `type="submit"`, or is associated with a `<form>` by id.

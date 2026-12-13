@@ -16,6 +16,8 @@ export default function FaceEnrolment() {
   const streamRef = useRef(null);
   const rafRef = useRef(0);
   const collectingRef = useRef(false);
+  const captureTimerRef = useRef(null);
+  const qualitiesRef = useRef([]);
 
   const [employees, setEmployees] = useState(null);
   const [employeeId, setEmployeeId] = useState(location.state?.employeeId ?? '');
@@ -46,12 +48,24 @@ export default function FaceEnrolment() {
     loadEmployees();
   }, [loadEmployees]);
 
+  const endCapture = useCallback(() => {
+    clearTimeout(captureTimerRef.current);
+    captureTimerRef.current = null;
+    collectingRef.current = false;
+    setCapturing(false);
+  }, []);
+
   useEffect(() => {
     // A captured photo belongs to one employee — drop it when the selection
-    // changes so it can never be saved against the wrong record.
+    // changes so it can never be saved against the wrong record. The same
+    // applies to facial samples: otherwise employee A's descriptors could be
+    // saved onto employee B's record.
     setShot(null);
     setPhotoSaved(false);
     setPhotoMsg(null);
+    setSamples([]);
+    setResult(null);
+    endCapture();
     if (!employeeId) {
       setStatus(null);
       return;
@@ -70,14 +84,16 @@ export default function FaceEnrolment() {
 
   const stopCamera = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
+    clearTimeout(captureTimerRef.current);
+    captureTimerRef.current = null;
     collectingRef.current = false;
+    setCapturing(false);
     if (streamRef.current) {
       for (const t of streamRef.current.getTracks()) t.stop();
       streamRef.current = null;
     }
     if (videoRef.current) videoRef.current.srcObject = null;
     setCameraOn(false);
-    setCapturing(false);
   }, []);
 
   useEffect(() => stopCamera, [stopCamera]);
@@ -107,12 +123,10 @@ export default function FaceEnrolment() {
     cancelAnimationFrame(rafRef.current);
 
     const ctx = canvas.getContext('2d');
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width;
-    canvas.height = rect.height;
 
     let lastSampleAt = 0;
     let lastDetectAt = 0;
+    let lastLiveAt = 0;
     let cachedFaces = [];
     let busy = false;
 
@@ -136,22 +150,43 @@ export default function FaceEnrolment() {
         }
       }
       const faces = cachedFaces;
-
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
       const best = faces.length
         ? [...faces].sort((a, b) => b.quality - a.quality)[0]
         : null;
-      setLive({ quality: best?.quality ?? 0, faces: faces.length, box: best?.box ?? null });
+
+      // Only publish telemetry at detection cadence — pushing React state on
+      // every animation frame re-rendered the whole page ~60x/second.
+      if (now - lastLiveAt > 125) {
+        lastLiveAt = now;
+        setLive({ quality: best?.quality ?? 0, faces: faces.length, box: best?.box ?? null });
+      }
+
+      // Keep the bitmap matched to the element (it changes on resize).
+      const cw = canvas.clientWidth;
+      const ch = canvas.clientHeight;
+      if (cw && ch && (canvas.width !== cw || canvas.height !== ch)) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       // draw reticle
       if (best) {
+        // The <video> uses object-cover, so it is centre-cropped to fill the
+        // 16:9 box. Reproduce that exact transform or the box lands nowhere
+        // near the face.
+        const vw = video.videoWidth || 640;
+        const vh = video.videoHeight || 480;
+        const cover = Math.max(canvas.width / vw, canvas.height / vh);
+        const dw = vw * cover;
+        const dh = vh * cover;
+        const ox = (canvas.width - dw) / 2;
+        const oy = (canvas.height - dh) / 2;
         const b = best.box;
-        const sx = canvas.width / (video.videoWidth || 640);
-        const sy = canvas.height / (video.videoHeight || 480);
-        const x = b.x * (video.videoWidth || 640) * sx;
-        const y = b.y * (video.videoHeight || 480) * sy;
-        const w = b.w * (video.videoWidth || 640) * sx;
-        const h = b.h * (video.videoHeight || 480) * sy;
+        const x = ox + b.x * dw;
+        const y = oy + b.y * dh;
+        const w = b.w * dw;
+        const h = b.h * dh;
         ctx.strokeStyle = best.quality >= MIN_QUALITY ? '#34d399' : '#fbbf24';
         ctx.lineWidth = 2;
         ctx.strokeRect(x, y, w, h);
@@ -167,8 +202,8 @@ export default function FaceEnrolment() {
         lastSampleAt = now;
         setSamples((prev) => {
           if (prev.length >= TARGET_SAMPLES) return prev;
+          qualitiesRef.current = [...qualitiesRef.current, best.quality];
           const next = [...prev, best.descriptor];
-          if (next.length >= TARGET_SAMPLES) collectingRef.current = false;
           return next;
         });
       }
@@ -177,15 +212,24 @@ export default function FaceEnrolment() {
   }
 
   function beginCapture() {
+    clearTimeout(captureTimerRef.current);
     setSamples([]);
+    qualitiesRef.current = [];
     setResult(null);
     setCapturing(true);
     collectingRef.current = true;
-    setTimeout(() => {
+    captureTimerRef.current = setTimeout(() => {
+      captureTimerRef.current = null;
       collectingRef.current = false;
       setCapturing(false);
     }, 20000);
   }
+
+  // Reaching the target closes the session immediately: without this the user
+  // sat behind a disabled "Capturing..." button until the 20 s window expired.
+  useEffect(() => {
+    if (samples.length >= TARGET_SAMPLES && capturing) endCapture();
+  }, [samples.length, capturing, endCapture]);
 
   async function save() {
     if (!employeeId || samples.length === 0) return;
@@ -195,10 +239,16 @@ export default function FaceEnrolment() {
       const res = await api.post('/enrolment', {
         employee_id: employeeId,
         embeddings: samples,
-        quality: Number((samples.length ? live.quality : 0).toFixed(3)),
+        quality: Number(
+          (qualitiesRef.current.length
+            ? qualitiesRef.current.reduce((a, b) => a + b, 0) / qualitiesRef.current.length
+            : 0
+          ).toFixed(3)
+        ),
       });
       setResult(res);
       setSamples([]);
+      qualitiesRef.current = [];
       loadEmployees();
       setStatus(await api.get(`/enrolment/${employeeId}`));
     } catch (err) {
@@ -214,6 +264,7 @@ export default function FaceEnrolment() {
     setSaving(true);
     try {
       await api.del(`/enrolment/${employeeId}`);
+      setResult(null);
       setStatus(await api.get(`/enrolment/${employeeId}`));
       loadEmployees();
     } catch (err) {
@@ -419,7 +470,8 @@ export default function FaceEnrolment() {
               <div className="mt-4 space-y-2">
                 <button
                   className="btn-primary w-full"
-                  disabled={!cameraOn || capturing || samples.length >= TARGET_SAMPLES || !employeeId}
+                  disabled={!cameraOn || capturing || !employeeId}
+                  title={!employeeId ? 'Select an employee first' : !cameraOn ? 'Turn the camera on first' : ''}
                   onClick={beginCapture}
                 >
                   {capturing ? <Spinner /> : <Fingerprint className="h-4 w-4" />}

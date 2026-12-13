@@ -13,7 +13,11 @@
  */
 import { api } from './api.js';
 
-const POLL_MS = 1000;
+// Fast while the WebRTC handshake is in flight (latency matters there),
+// slow once the stream is up or we are only waiting to be scanned — this
+// keeps steady-state request volume and serverless CPU time low.
+const POLL_MS = 700;
+const POLL_SLOW_MS = 4000;
 const STUN = [{ urls: 'stun:stun.l.google.com:19302' }];
 
 function emitSafe(listeners, state) {
@@ -50,7 +54,7 @@ class PhoneLink {
       pairingExpiresAt: this.pairingExpiresAt,
       status: this.status,
       error: this.error,
-      remoteStream: this.remoteStream,
+      stream: this.remoteStream, // consumed by Cameras + Live Vision
       sessionId: this.session?.id ?? null,
       lastSeenAt: this.session?.last_seen_at ?? null,
     };
@@ -64,6 +68,8 @@ class PhoneLink {
 
   emit() {
     emitSafe(this.listeners, this.getState());
+    // Re-evaluate the poll cadence whenever the status changes.
+    if (this.pollTimer) this.startPolling();
   }
 
   /* ------------------------------------------------------------ */
@@ -78,9 +84,11 @@ class PhoneLink {
       this.pairingToken = res.pairing_token;
       this.pairingExpiresAt = res.expires_at;
       this.status = 'pairing';
-      this.emit();
-      this.startPolling();
       this.startCountdown();
+      this.emit();
+      // Hydrates this.session so the long-poll has a session id to watch;
+      // refresh() starts polling for us.
+      await this.refresh();
       return res;
     } catch (err) {
       this.status = 'error';
@@ -157,21 +165,31 @@ class PhoneLink {
   /* signalling                                                     */
   /* ------------------------------------------------------------ */
 
+  pollDelay() {
+    return this.status === 'connecting' ? POLL_MS : POLL_SLOW_MS;
+  }
+
   startPolling() {
-    if (this.pollTimer) return;
-    this.pollTimer = setInterval(() => this.tick(), POLL_MS);
+    if (!this.session?.id) return;
+    const delay = this.pollDelay();
+    if (this.pollTimer && this.pollDelayMs === delay) return;
+    clearInterval(this.pollTimer);
+    this.pollDelayMs = delay;
+    this.pollTimer = setInterval(() => this.tick(), delay);
     this.tick();
   }
 
   stopPolling() {
     clearInterval(this.pollTimer);
     this.pollTimer = null;
+    this.pollDelayMs = null;
   }
 
   async tick() {
     if (!this.session?.id) {
       await this.refresh();
       if (!this.session?.id) return;
+      if (!this.pollTimer) this.startPolling();
     }
     if (this.session.status === 'ended') {
       this.stopPolling();

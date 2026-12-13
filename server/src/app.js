@@ -23,7 +23,15 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use('/api', apiLimiter, routes);
+// The two signalling polls run at their own client-controlled cadence and are
+// rate-limited separately; putting them behind the general limiter let normal
+// app traffic push the camera link over the limit and break the connection.
+const SIGNAL_PATHS = new Set(['/api/phone/signal', '/api/phone/device/signal']);
+app.use('/api', (req, res, next) => {
+  const path = String(req.originalUrl || req.url).split('?')[0];
+  if (SIGNAL_PATHS.has(path)) return next();
+  return apiLimiter(req, res, next);
+}, routes);
 app.use('/api', notFoundHandler);
 app.use(errorHandler);
 

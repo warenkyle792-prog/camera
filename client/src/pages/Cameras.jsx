@@ -200,6 +200,12 @@ export default function Cameras() {
 
   useEffect(() => phoneLink.subscribe(setPhone), []);
 
+  // A paired session must survive a page reload: rehydrate it (and its
+  // long-poll) as soon as the page opens.
+  useEffect(() => {
+    phoneLink.refresh();
+  }, []);
+
   const beginPairing = useCallback(async () => {
     setPhoneError(null);
     setNotice(null);

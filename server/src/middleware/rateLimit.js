@@ -28,6 +28,19 @@ export const ingestLimiter = rateLimit({
   message: { error: { code: 'rate_limited', message: 'Event ingestion rate exceeded.' } },
 });
 
+/**
+ * Signalling polls. These are paced by the client and carry the WebRTC
+ * handshake, so they must never be starved by unrelated traffic — otherwise
+ * the camera link silently dies mid-session.
+ */
+export const signalLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 150,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: { code: 'rate_limited', message: 'Signalling rate exceeded. Slow down and retry.' } },
+});
+
 /** Limiter for the public phone-camera pairing claim endpoint. */
 export const pairLimiter = rateLimit({
   windowMs: 60_000,
