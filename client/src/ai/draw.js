@@ -88,12 +88,38 @@ export function drawOverlay(ctx, state, { width, height }) {
 
   // --- people -------------------------------------------------------------
   for (const person of state.people ?? []) {
-    const accent =
-      person.identity?.status === 'verified'
-        ? GREEN
-        : person.identity?.status === 'unknown'
-          ? AMBER
-          : BLUE;
+    const status = person.identity?.status;
+    const notVerified = status === 'unknown' || status === 'rejected';
+    const accent = status === 'verified' ? GREEN : notVerified ? AMBER : BLUE;
+
+    // Unrecognised people get an explicit dashed frame so they are pointed
+    // out on the feed even when the label chip is clipped or overlapping.
+    if (notVerified) {
+      ctx.save();
+      ctx.strokeStyle = AMBER;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 5]);
+      ctx.globalAlpha = 0.9;
+      roundRect(
+        ctx,
+        px(person.bbox.x),
+        py(person.bbox.y),
+        px(person.bbox.w),
+        py(person.bbox.h),
+        8
+      );
+      ctx.stroke();
+      ctx.restore();
+
+      // Labelled below the frame — the identity chip already sits above the
+      // head, so this keeps the two from colliding.
+      ctx.save();
+      ctx.font = '700 10px Inter, sans-serif';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = AMBER;
+      ctx.fillText('NOT RECOGNISED', px(person.bbox.x), py(person.bbox.y + person.bbox.h) + 6);
+      ctx.restore();
+    }
 
     // skeleton
     const lm = person.landmarks;
@@ -159,7 +185,7 @@ export function drawOverlay(ctx, state, { width, height }) {
       lines.push({ text: `Employee ID: ${person.identity.employee.employee_number}` });
       lines.push({ text: `Department: ${person.identity.employee.department}` });
       lines.push({ text: 'Status: VERIFIED', color: GREEN });
-    } else if (person.identity?.status === 'unknown') {
+    } else if (notVerified) {
       lines.push({ text: 'UNKNOWN PERSON', bold: true, color: AMBER });
       lines.push({ text: 'Identity: NOT VERIFIED', color: AMBER });
     } else {

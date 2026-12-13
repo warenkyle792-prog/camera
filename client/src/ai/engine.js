@@ -20,6 +20,10 @@ import { api } from '../lib/api.js';
 
 const VERIFY_INTERVAL_MS = 1200;
 const IDENTITY_TTL_MS = 25_000;
+/** Tracked this long with no match at all → report NOT VERIFIED on screen. */
+const UNKNOWN_GRACE_MS = 4000;
+/** Keep the last good result briefly when a single frame's inference throws. */
+const STALE_RESULT_MS = 600;
 const ACTIVITY_LOG_GAP_MS = 6000;
 const PREDICTION_LOG_GAP_MS = 9000;
 const ACTIVITY_FLUSH_MS = 1500;
@@ -34,6 +38,7 @@ const DEFAULT_SETTINGS = {
 function newPersonState(id) {
   return {
     id,
+    firstSeenAt: 0,
     bbox: { x: 0, y: 0, w: 0, h: 0 },
     landmarks: null,
     headAnchor: null,
@@ -92,6 +97,9 @@ export class VisionEngine {
     this.workCtx = null;
     this.lastFaces = [];
     this.lastHands = [];
+    this.lastPoses = [];
+    this.lastPoseAt = 0;
+    this.lastHandsAt = 0;
     this.faceFrameDivider = 2;
     this.handFrameDivider = 2;
   }
@@ -274,7 +282,17 @@ export class VisionEngine {
     const now = performance.now();
 
     // --- pose (every processed frame) -----------------------------------
-    const poses = detectPoses(source, ts);
+    // A single failing frame must not abort the whole pipeline: keep the last
+    // good result briefly so tracking, faces, hands and identity all continue.
+    let poses;
+    try {
+      poses = detectPoses(source, ts);
+      this.lastPoses = poses;
+      this.lastPoseAt = now;
+    } catch (err) {
+      this.lastError = `Pose detection failed: ${err.message}`;
+      poses = now - this.lastPoseAt < STALE_RESULT_MS ? this.lastPoses : [];
+    }
 
     // --- faces (staggered) ----------------------------------------------
     if (this.frameCount % this.faceFrameDivider === 0) {
@@ -289,7 +307,13 @@ export class VisionEngine {
 
     // --- hands (staggered) ----------------------------------------------
     if (this.frameCount % this.handFrameDivider === 0) {
-      this.lastHands = detectHands(source, ts);
+      try {
+        this.lastHands = detectHands(source, ts);
+        this.lastHandsAt = now;
+      } catch (err) {
+        this.lastError = `Hand detection failed: ${err.message}`;
+        if (now - this.lastHandsAt > STALE_RESULT_MS) this.lastHands = [];
+      }
     }
     const hands = this.lastHands;
     this.frameCount += 1;
@@ -305,7 +329,11 @@ export class VisionEngine {
       const id = trackByIndex.get(index);
       if (id == null) return;
       seen.add(id);
-      if (!this.people.has(id)) this.people.set(id, newPersonState(id));
+      if (!this.people.has(id)) {
+        const fresh = newPersonState(id);
+        fresh.firstSeenAt = now;
+        this.people.set(id, fresh);
+      }
       const person = this.people.get(id);
       const track = this.tracker.get(id);
       person.bbox = pose.bbox;
@@ -538,10 +566,39 @@ export class VisionEngine {
     }
   }
 
+  /**
+   * Identity shown on screen. An unrecognised person must stay pointed out as
+   * UNKNOWN PERSON / NOT VERIFIED instead of dropping back to "analysing…"
+   * once the identity TTL lapses, and anyone tracked for a few seconds with
+   * no match at all is reported the same way. `rejected` (no template above
+   * threshold) is normalised to `unknown` so every surface agrees.
+   */
+  displayIdentity(person, now) {
+    const fresh = person.identity.at && now - person.identity.at < IDENTITY_TTL_MS;
+    const status = person.identity.status;
+
+    // Not recognised: keep pointing it out whether the result is fresh or has
+    // aged past the TTL. Only a real match may ever replace it.
+    if (status === 'unknown' || status === 'rejected') {
+      return { ...person.identity, status: 'unknown', employee: null };
+    }
+
+    if (fresh) return person.identity;
+
+    // No face has ever been associated with this track. After a short grace
+    // period report it as not verified rather than "analysing…" forever.
+    if (!person.identity.at && now - (person.firstSeenAt ?? now) > UNKNOWN_GRACE_MS) {
+      return { status: 'unknown', employee: null, score: null, at: 0 };
+    }
+
+    // Verified result has aged out and is being re-checked — say so honestly.
+    return { status: 'pending', employee: null, score: null, at: 0 };
+  }
+
   emitPeople() {
+    const now = performance.now();
     const out = [];
     for (const person of this.people.values()) {
-      const fresh = person.identity.at && performance.now() - person.identity.at < IDENTITY_TTL_MS;
       out.push({
         id: person.id,
         bbox: person.bbox,
@@ -549,9 +606,7 @@ export class VisionEngine {
         headAnchor: person.headAnchor,
         hands: person.hands,
         faceBox: person.faceBox,
-        identity: fresh
-          ? person.identity
-          : { status: 'pending', employee: null, score: null, at: 0 },
+        identity: this.displayIdentity(person, now),
         activity: person.activity,
         activityConfidence: person.activityConfidence,
         movement: person.movement,

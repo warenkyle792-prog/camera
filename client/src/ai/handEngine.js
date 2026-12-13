@@ -31,10 +31,24 @@ export function initHands() {
   return initPromise;
 }
 
+/**
+ * Same strictly-increasing timestamp rule as poseEngine: VIDEO mode aborts
+ * with "Packet timestamp mismatch" if a timestamp is ever repeated.
+ */
+let lastTimestamp = 0;
+
+function nextTimestamp(timestampMs) {
+  const base = Number.isFinite(timestampMs) ? timestampMs : 0;
+  const ts = Math.max(base, lastTimestamp + 1);
+  lastTimestamp = ts;
+  return ts;
+}
+
 /** @returns {Array<{landmarks:Array, bbox:{x,y,w,h}, handedness:string}>} */
 export function detectHands(source, timestampMs) {
   if (!handLandmarker) return [];
-  const result = handLandmarker.detectForVideo(source, timestampMs);
+  // Bumped before the call so a throw still advances the sequence.
+  const result = handLandmarker.detectForVideo(source, nextTimestamp(timestampMs));
   const hands = [];
   const list = result?.landmarks ?? [];
   const categories = result?.handedness ?? [];

@@ -16,6 +16,11 @@ import { PageHeader, Card, Badge, Notice, Spinner, Bar } from '../components/ui.
 
 const MODEL_LABELS = { face: 'Face recognition', pose: 'Body pose', hands: 'Hand gestures' };
 
+/** `rejected` (no template above threshold) and `unknown` are both NOT VERIFIED. */
+function notVerified(identity) {
+  return identity?.status === 'unknown' || identity?.status === 'rejected';
+}
+
 export default function LiveVision() {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -108,6 +113,10 @@ export default function LiveVision() {
 
   const active = status.camera === 'active';
   const primary = people[0] ?? null;
+  // The panel follows the first tracked person, but a gesture from anyone in
+  // frame should still be visible — otherwise waves from person 02+ read as
+  // "nothing" on screen.
+  const gesturer = people.find((p) => p.gesture && p.gesture !== 'None') ?? primary;
 
   return (
     <div className="animate-fade-up">
@@ -211,7 +220,7 @@ export default function LiveVision() {
                         <div className="truncate text-xs font-medium text-white">
                           {p.identity.status === 'verified' && p.identity.employee
                             ? p.identity.employee.full_name
-                            : p.identity.status === 'unknown'
+                            : notVerified(p.identity)
                               ? 'Unknown person'
                               : `Person ${String(p.id).padStart(2, '0')}`}
                         </div>
@@ -219,7 +228,7 @@ export default function LiveVision() {
                           {p.activity} · {p.movement}
                         </div>
                       </div>
-                      <Badge tone={p.identity.status === 'verified' ? 'success' : p.identity.status === 'unknown' ? 'warn' : 'neutral'}>
+                      <Badge tone={p.identity.status === 'verified' ? 'success' : notVerified(p.identity) ? 'warn' : 'neutral'}>
                         {p.identity.status === 'verified' ? `ID ${(p.identity.score ?? 0).toFixed(2)}` : p.identity.status}
                       </Badge>
                     </div>
@@ -274,7 +283,7 @@ export default function LiveVision() {
                   Similarity score is a distance measure against the stored template — not a probability of identity.
                 </p>
               </div>
-            ) : primary.identity.status === 'unknown' ? (
+            ) : notVerified(primary.identity) ? (
               <div>
                 <div className="text-[10px] font-semibold tracking-[0.16em] text-amber-300">UNKNOWN PERSON</div>
                 <div className="mt-1 font-display text-lg font-semibold text-white/80">NOT VERIFIED</div>
@@ -316,10 +325,25 @@ export default function LiveVision() {
           </PanelSection>
 
           <PanelSection label="Gesture" icon={Hand} tone="violet">
-            {primary ? (
-              <div className="font-display text-lg font-semibold text-white">{primary.gesture}</div>
-            ) : (
+            {!primary ? (
               <p className="text-xs text-white/35">No data.</p>
+            ) : gesturer.gesture && gesturer.gesture !== 'None' ? (
+              <div>
+                <div className="font-display text-lg font-semibold text-white">{gesturer.gesture}</div>
+                <div className="mt-1 text-xs text-white/45">
+                  confidence {(gesturer.gestureConfidence * 100).toFixed(0)}%
+                  {gesturer.id !== primary.id
+                    ? ` · person ${String(gesturer.id).padStart(2, '0')}`
+                    : ''}
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div className="font-display text-lg font-semibold text-white/50">None</div>
+                <p className="mt-1 text-xs text-white/35">
+                  Raise an open palm, a fist, a thumbs up or a peace sign.
+                </p>
+              </div>
             )}
           </PanelSection>
 

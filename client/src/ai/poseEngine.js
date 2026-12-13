@@ -38,9 +38,28 @@ export function initPose() {
  * @param {number} timestampMs monotonic timestamp required by VIDEO mode
  * @returns {Array<{landmarks:Array, worldLandmarks:Array, bbox:{x,y,w,h}}>}
  */
+/**
+ * MediaPipe VIDEO mode rejects any timestamp that is not strictly greater
+ * than the previous call — a repeat produces
+ * `Packet timestamp mismatch on a calculator receiving from stream "norm_rect"`
+ * and aborts the graph. rAF timestamps are monotonic within one loop, but a
+ * stop/start race or a second engine can hand the same frame to the shared
+ * landmarker twice, so enforce a strictly increasing sequence here. The graph
+ * then can never see a repeat, whatever the caller passes in.
+ */
+let lastTimestamp = 0;
+
+function nextTimestamp(timestampMs) {
+  const base = Number.isFinite(timestampMs) ? timestampMs : 0;
+  const ts = Math.max(base, lastTimestamp + 1);
+  lastTimestamp = ts;
+  return ts;
+}
+
 export function detectPoses(source, timestampMs) {
   if (!poseLandmarker) return [];
-  const result = poseLandmarker.detectForVideo(source, timestampMs);
+  // Bumped before the call so a throw still advances the sequence.
+  const result = poseLandmarker.detectForVideo(source, nextTimestamp(timestampMs));
   const poses = [];
   const list = result?.landmarks ?? [];
   for (let i = 0; i < list.length; i += 1) {
