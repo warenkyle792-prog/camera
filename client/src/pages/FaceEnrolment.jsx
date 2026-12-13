@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
-import { Fingerprint, Video, VideoOff, Trash2, CheckCircle2, RefreshCw } from 'lucide-react';
+import { Fingerprint, Video, VideoOff, Trash2, CheckCircle2, RefreshCw, Camera } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { loadFaceModels, detectFaces } from '../ai/faceEngine.js';
 import { PageHeader, Card, Field, Notice, Spinner, Badge, Loading, Bar, EmptyState } from '../components/ui.jsx';
@@ -28,6 +28,12 @@ export default function FaceEnrolment() {
   const [capturing, setCapturing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState(null);
+  // Still photo captured from the webcam, previewed then saved as the
+  // employee's profile picture through POST /employees/:id/photo.
+  const [shot, setShot] = useState(null);
+  const [photoSaving, setPhotoSaving] = useState(false);
+  const [photoSaved, setPhotoSaved] = useState(false);
+  const [photoMsg, setPhotoMsg] = useState(null);
 
   const loadEmployees = useCallback(() => {
     api
@@ -41,6 +47,11 @@ export default function FaceEnrolment() {
   }, [loadEmployees]);
 
   useEffect(() => {
+    // A captured photo belongs to one employee — drop it when the selection
+    // changes so it can never be saved against the wrong record.
+    setShot(null);
+    setPhotoSaved(false);
+    setPhotoMsg(null);
     if (!employeeId) {
       setStatus(null);
       return;
@@ -212,6 +223,74 @@ export default function FaceEnrolment() {
     }
   }
 
+  /**
+   * Grab one still from the webcam. The <video> uses `object-cover`, so the
+   * visible frame is a centre-crop of the sensor output — the same crop is
+   * reproduced here so the shot matches exactly what the user was framing.
+   * Longest edge is capped at 640 px (well under the API's 5 MB limit).
+   */
+  function takePhoto() {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || !video.videoWidth) return;
+    setError(null);
+    setPhotoMsg(null);
+    setPhotoSaved(false);
+
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const rect = video.getBoundingClientRect();
+    const cw = rect.width || vw;
+    const ch = rect.height || vh;
+
+    const cover = Math.max(cw / vw, ch / vh);
+    const sw = Math.min(vw, cw / cover);
+    const sh = Math.min(vh, ch / cover);
+    const sx = (vw - sw) / 2;
+    const sy = (vh - sh) / 2;
+
+    const scale = Math.min(1, 640 / Math.max(sw, sh));
+    const outW = Math.max(1, Math.round(sw * scale));
+    const outH = Math.max(1, Math.round(sh * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    canvas.getContext('2d').drawImage(video, sx, sy, sw, sh, 0, 0, outW, outH);
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    setShot({
+      preview: dataUrl,
+      data_base64: dataUrl.split(',')[1],
+      content_type: 'image/jpeg',
+      file_name: `enrolment-${Date.now()}.jpg`,
+    });
+    setPhotoMsg({ tone: 'info', text: 'Photo captured. Review it, then save it to the employee record.' });
+  }
+
+  async function savePhoto() {
+    if (!employeeId || !shot || photoSaved) return;
+    setPhotoSaving(true);
+    setError(null);
+    setPhotoMsg(null);
+    try {
+      await api.post(`/employees/${employeeId}/photo`, {
+        file_name: shot.file_name,
+        content_type: shot.content_type,
+        data_base64: shot.data_base64,
+      });
+      setPhotoSaved(true);
+      setPhotoMsg({
+        tone: 'success',
+        text: `Photo saved for ${selected?.full_name ?? 'the employee'} — it now appears on the Employees page and in recognition results.`,
+      });
+      loadEmployees();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPhotoSaving(false);
+    }
+  }
+
   const eligible = (employees ?? []).filter(
     (e) => e.consent_status === 'granted' && e.status === 'active'
   );
@@ -262,14 +341,24 @@ export default function FaceEnrolment() {
                 </div>
               )}
               {cameraOn && (
-                <div className="absolute left-3 top-3 flex items-center gap-2">
-                  <button className="btn-danger !py-1.5 !text-xs" onClick={stopCamera}>
-                    <VideoOff className="h-3.5 w-3.5" /> Off
+                <>
+                  <div className="absolute left-3 top-3 flex items-center gap-2">
+                    <button className="btn-danger !py-1.5 !text-xs" onClick={stopCamera}>
+                      <VideoOff className="h-3.5 w-3.5" /> Off
+                    </button>
+                    <Badge tone={live.faces === 1 ? 'success' : live.faces > 1 ? 'warn' : 'neutral'}>
+                      {live.faces === 0 ? 'no face' : live.faces === 1 ? '1 face' : `${live.faces} faces`}
+                    </Badge>
+                  </div>
+                  <button
+                    className="btn-primary absolute bottom-3 right-3 !py-2 !text-xs"
+                    onClick={takePhoto}
+                    disabled={!employeeId}
+                    title={employeeId ? 'Capture a still photo' : 'Select an employee first'}
+                  >
+                    <Camera className="h-3.5 w-3.5" /> Take photo
                   </button>
-                  <Badge tone={live.faces === 1 ? 'success' : live.faces > 1 ? 'warn' : 'neutral'}>
-                    {live.faces === 0 ? 'no face' : live.faces === 1 ? '1 face' : `${live.faces} faces`}
-                  </Badge>
-                </div>
+                </>
               )}
               {live.faces > 1 && (
                 <div className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-lg bg-amber-500/20 px-3 py-1.5 text-xs text-amber-200 backdrop-blur">
@@ -354,6 +443,75 @@ export default function FaceEnrolment() {
                   Hold still and look at the camera. Samples are only accepted above {MIN_QUALITY * 100}% quality.
                 </p>
               ) : null}
+            </Card>
+
+            <Card>
+              <div className="mb-3 flex items-center justify-between">
+                <span className="label">Profile photo</span>
+                <Badge tone={photoSaved ? 'success' : shot ? 'warn' : 'neutral'}>
+                  {photoSaved ? 'saved' : shot ? 'unsaved' : 'no photo'}
+                </Badge>
+              </div>
+
+              <div className="flex aspect-square w-full items-center justify-center overflow-hidden rounded-xl border border-dashed border-white/15 bg-ink-900">
+                {shot ? (
+                  <img src={shot.preview} alt="Captured photo preview" className="h-full w-full object-cover" />
+                ) : (
+                  <div className="px-4 text-center">
+                    <Camera className="mx-auto h-6 w-6 text-white/25" />
+                    <p className="mt-2 text-xs text-white/35">
+                      Take a photo with the webcam. It becomes the employee's profile picture on the Employees page and
+                      in recognition results.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="mt-3 space-y-2">
+                <button
+                  className="btn-ghost w-full"
+                  disabled={!cameraOn || !employeeId}
+                  onClick={takePhoto}
+                  title={!cameraOn ? 'Turn the camera on first' : !employeeId ? 'Select an employee first' : ''}
+                >
+                  {shot ? <RefreshCw className="h-4 w-4" /> : <Camera className="h-4 w-4" />}
+                  {shot ? 'Retake photo' : 'Take photo'}
+                </button>
+                <button
+                  className="btn-primary w-full"
+                  disabled={!shot || photoSaved || photoSaving || !employeeId}
+                  onClick={savePhoto}
+                >
+                  {photoSaving ? <Spinner /> : <CheckCircle2 className="h-4 w-4" />}
+                  {photoSaved ? 'Photo saved' : 'Save photo to employee'}
+                </button>
+                {shot && !photoSaved ? (
+                  <button
+                    className="btn-ghost w-full"
+                    onClick={() => {
+                      setShot(null);
+                      setPhotoMsg(null);
+                    }}
+                  >
+                    <Trash2 className="h-4 w-4" /> Discard
+                  </button>
+                ) : null}
+              </div>
+
+              {photoMsg ? (
+                <p
+                  className={`mt-3 text-[11px] leading-relaxed ${
+                    photoMsg.tone === 'success' ? 'text-emerald-300' : 'text-white/45'
+                  }`}
+                >
+                  {photoMsg.text}
+                </p>
+              ) : (
+                <p className="mt-3 text-[11px] leading-relaxed text-white/35">
+                  Stored in the private <span className="font-mono">profile-images</span> bucket and served through the
+                  authenticated API — there is no public URL.
+                </p>
+              )}
             </Card>
 
             <p className="px-1 text-[11px] leading-relaxed text-white/35">
