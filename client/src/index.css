@@ -1,0 +1,77 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background:
+    radial-gradient(1100px 700px at 80% -10%, rgba(14, 165, 233, 0.14), transparent 60%),
+    radial-gradient(900px 600px at -10% 30%, rgba(56, 189, 248, 0.08), transparent 55%),
+    #05070b;
+  font-family: Inter, system-ui, sans-serif;
+}
+
+@layer components {
+  .glass {
+    @apply bg-ink-850/70 backdrop-blur-xl border border-white/[0.07] rounded-2xl shadow-card;
+  }
+  .glass-strong {
+    @apply bg-ink-800/85 backdrop-blur-2xl border border-white/10 rounded-2xl shadow-card;
+  }
+  .label {
+    @apply text-[10px] font-semibold tracking-[0.18em] uppercase text-white/45;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition-all duration-200 disabled:opacity-40 disabled:cursor-not-allowed;
+  }
+  .btn-primary {
+    @apply btn bg-electric-500 text-ink-950 hover:bg-electric-400 shadow-glow;
+  }
+  .btn-ghost {
+    @apply btn bg-white/[0.05] text-white/85 border border-white/10 hover:bg-white/[0.09];
+  }
+  .btn-danger {
+    @apply btn bg-red-500/15 text-red-300 border border-red-500/30 hover:bg-red-500/25;
+  }
+  .field {
+    @apply w-full rounded-xl bg-ink-900/80 border border-white/10 px-3.5 py-2.5 text-sm text-white placeholder-white/35 outline-none transition focus:border-electric-500/70 focus:ring-2 focus:ring-electric-500/20;
+  }
+  .th {
+    @apply px-4 py-3 text-left text-[10px] font-semibold tracking-[0.16em] uppercase text-white/40;
+  }
+  .td {
+    @apply px-4 py-3 text-sm text-white/80 align-top;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.4);
+  background-clip: content-box;
+}
+
+canvas {
+  display: block;
+}

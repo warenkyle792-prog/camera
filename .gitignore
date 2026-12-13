@@ -1,0 +1,26 @@
+# dependencies
+node_modules/
+
+# environment — never commit real keys
+.env
+.env.local
+.env.*.local
+server/.env
+client/.env
+client/.env.local
+
+# build output
+client/dist/
+server/dist/
+
+# logs & editor artefacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# python / misc caches (if tooling is added later)
+__pycache__/
+*.pyc
