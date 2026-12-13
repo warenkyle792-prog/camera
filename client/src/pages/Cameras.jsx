@@ -143,6 +143,8 @@ export default function Cameras() {
   const [phone, setPhone] = useState(() => phoneLink.getState());
 
   const laptop = useLaptopCamera();
+  const dashRef = useRef(null);
+  const dashFullscreen = useIsFullscreen(dashRef);
   const ensuredRef = useRef(false);
 
   /* ---------------- data ---------------- */
@@ -287,7 +289,7 @@ export default function Cameras() {
   if (loading && !cameras.length) return <Loading />;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5" ref={dashRef}>
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="font-display text-xl font-semibold tracking-tight">Camera Monitoring</div>
@@ -299,6 +301,14 @@ export default function Cameras() {
           <Badge tone={phone.status === 'connected' ? 'success' : phone.status === 'pairing' ? 'warn' : 'neutral'}>
             {phone.status === 'connected' ? 'PHONE 02 LIVE' : phone.status === 'pairing' ? 'PAIRING' : 'PHONE 02 OFFLINE'}
           </Badge>
+          <button
+            className="btn-ghost"
+            title={dashFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen dashboard'}
+            onClick={() => toggleFullscreen(dashRef.current)}
+          >
+            {dashFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            {dashFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+          </button>
           <button className="btn-ghost" onClick={load} disabled={loading}>
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> Refresh
           </button>

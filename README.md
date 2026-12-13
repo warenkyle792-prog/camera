@@ -1,7 +1,5 @@
 # RADA AI VISION
 
-### SEE. RECOGNISE. UNDERSTAND.
-
 RADA is a production-oriented, local-first **AI computer vision and human activity intelligence** platform. It
 recognises enrolled employees from a webcam, tracks their body pose, classifies posture and gesture, and predicts the
 next likely movement — processing everything on the machine it runs on.
@@ -29,7 +27,9 @@ Browser (React + Vite)  ──►  Express API (Node.js)  ──►  Supabase Po
 8. [Testing](#testing)
 9. [Performance tuning](#performance-tuning)
 10. [What has and has not been verified](#what-has-and-has-not-been-verified)
-11. [Third-party assets](#third-party-assets)
+11. [Errors found and fixed in the repair pass](#errors-found-and-fixed-in-the-repair-pass)
+12. [New features in this release](#new-features-in-this-release)
+13. [Third-party assets](#third-party-assets)
 
 ---
 
@@ -51,17 +51,23 @@ No GPU, no paid AI APIs, no cloud inference. Everything heavy runs on the CPU.
 
 ### 1. Database
 
-Create (or reuse) a Supabase project, then apply the migration in
-[`supabase/migrations/0001_rada_core.sql`](supabase/migrations/0001_rada_core.sql):
+Create (or reuse) a Supabase project, then apply **both** migrations in order:
 
-* **Supabase Dashboard → SQL Editor → paste the file → Run**, or
+1. [`supabase/migrations/0001_rada_core.sql`](supabase/migrations/0001_rada_core.sql)
+2. [`supabase/migrations/0002_camera_sessions.sql`](supabase/migrations/0002_camera_sessions.sql)
+
+* **Supabase Dashboard → SQL Editor → paste the file → Run** (once per file), or
 * `supabase db push` if you use the Supabase CLI.
 
-The migration creates `user_accounts`, `employees`, `face_templates`, `cameras`,
+`0001` creates `user_accounts`, `employees`, `face_templates`, `cameras`,
 `recognition_events`, `activity_events`, `predictions`, `audit_logs`, `system_settings`,
 enables Row Level Security with explicit deny policies, creates the private
 `profile-images` storage bucket, and registers a nightly retention job (`pg_cron` when
 available).
+
+`0002` adds `camera_sessions` (phone pairing, WebRTC session state, device telemetry)
+and `camera_signals` (the offer/answer/ICE long-poll queue), both RLS-enabled with deny
+policies, plus `rada_purge_camera_sessions()` for abandoned and ended sessions.
 
 ### 2. Backend
 
@@ -88,12 +94,18 @@ npm run dev                # http://localhost:4000
 
 ```bash
 cd client
-npm install
+npm install                # installs react, lucide-react, face-api, mediapipe, qrcode-generator
 npm run dev                # http://localhost:5173
 ```
 
 The Vite dev server proxies `/api` to `http://127.0.0.1:4000`, so the browser only ever
 issues relative requests.
+
+**Phone camera (Camera 02)** additionally needs to be reachable over **HTTPS** on the
+laptop, because the phone scans a QR code pointing at the deployment. In local
+development `http://<laptop-ip>:5173` works on the same Wi-Fi (Chrome treats it as a
+secure context); in production the Vercel HTTPS URL is used automatically. No extra
+server, tunnel or public port is required — only signalling travels through the API.
 
 ### 4. First run
 
@@ -124,6 +136,7 @@ read from Supabase.**
 ```
 camera/
 ├── supabase/migrations/0001_rada_core.sql   # schema, RLS, indexes, retention
+├── supabase/migrations/0002_camera_sessions.sql  # phone pairing + WebRTC signals
 ├── server/                                  # Express API
 │   ├── .env.example
 │   ├── src/
@@ -132,7 +145,7 @@ camera/
 │   │   ├── lib/{supabase,crypto,audit}.js
 │   │   ├── middleware/{auth,rateLimit,validate,error}.js
 │   │   └── routes/{auth,employees,enrolment,recognition,
-│   │               events,cameras,dashboard,reports,settings}.js
+│   │               events,cameras,dashboard,reports,settings,phone}.js
 │   └── test/crypto.test.js
 └── client/                                  # React + Vite + Tailwind
     ├── public/models/                       # face-api weights + .task models
@@ -148,8 +161,9 @@ camera/
         │   ├── movement.js                  # approach / away / leaving
         │   ├── predictor.js                 # short-horizon predictions
         │   └── draw.js                      # canvas overlays
-        ├── pages/                           # 11 navigation destinations
-        └── components/, lib/
+        ├── pages/                           # 12 navigation destinations + /pair (phone)
+        ├── components/                      # ui, Layout, PhotoUploader, QrCode
+        └── lib/                             # api, auth, image, phoneLink, fullscreen
 ```
 
 ---
@@ -167,13 +181,15 @@ camera/
 | `predictions` | predicted activity, confidence, and the resolved actual activity |
 | `audit_logs` | who did what, when, from which IP |
 | `system_settings` | thresholds, cooldowns, processing resolution/fps, retention windows |
+| `camera_sessions` | phone pairing tokens, session tokens, device telemetry, session status |
+| `camera_signals` | offer/answer/ICE/bye messages, polled by both peers as a cursor |
 
 Constraints enforced in the database: employee-number format, consent/enrolment/status
 enums, confidence bounds `0..1`, foreign keys with `ON DELETE CASCADE` for biometric data
 and `SET NULL` for events, plus indexes on every time/employee/camera lookup used by the
 UI.
 
-**Row Level Security is enabled on all nine tables with explicit deny policies for
+**Row Level Security is enabled on all eleven tables with explicit deny policies for
 `anon` and `authenticated`.** Only the backend's service-role client (which bypasses RLS)
 reads or writes them, and it does so over authenticated JWT endpoints.
 
@@ -198,12 +214,17 @@ reads or writes them, and it does so over authenticated JWT endpoints.
 | Activity history | `pages/ActivityMonitoring.jsx` with employee/department/date/activity/camera filters |
 | Recognition history | `pages/RecognitionHistory.jsx` |
 | Movement predictions page | `pages/MovementPredictions.jsx` with manual actual-outcome resolution |
-| Camera management | `pages/Cameras.jsx` (create, test, activate, edit, delete) |
+| Camera management | `pages/Cameras.jsx` — select camera, both feeds, switch main view, rename, activate/deactivate, disconnect |
+| Phone camera (Camera 02) | `pages/Cameras.jsx` QR section → `pages/Pair.jsx` on the phone → `lib/phoneLink.js` WebRTC → `routes/phone.js` |
+| Photo upload | `components/PhotoUploader.jsx` + `lib/image.js` — drag-and-drop, JPG/JPEG/PNG/WEBP, 8 MB limit, crop/reposition |
+| Registration | `pages/Registration.jsx` — sectioned form, `Save employee` / `Cancel`, duplicate numbers impossible by construction |
+| Fullscreen | `lib/fullscreen.js` — per-feed and whole-dashboard, ESC to exit, on Live Vision and Cameras |
 | Reports | `pages/Reports.jsx` + CSV export endpoints |
 | Settings | `pages/Settings.jsx` — thresholds, processing, retention, accounts, audit log |
 | Auth & RBAC | JWT sessions, `admin`/`operator`/`viewer`, lockout after 8 failed attempts |
 | Consent management | grant / deny / **withdraw** → template deleted immediately |
 | Alternative ID | `employees.alternative_id` for employees who decline recognition |
+| Multi-camera identity | each recognition event records its own `camera_id` and timestamp; a person seen on two cameras is only merged when the face template verifies |
 
 ---
 
@@ -249,6 +270,11 @@ rather than inventing a result.
 * Input validation via `zod` on every mutating endpoint; parameterised queries only.
 * Every privileged action writes an `audit_logs` row.
 * Withdrawal or denial of consent immediately deactivates the employee's template.
+* **Phone pairing**: the QR code carries a single-use token valid for 5 minutes, claimed
+  exactly once (guarded by `status = 'pending'`) and exchanged for a 12-hour session token
+  held only by the phone. The public claim endpoint is rate-limited to 20/min. Signalling
+  is stored in RLS-protected tables and read with the session token; video itself is
+  peer-to-peer and never traverses the API.
 * **RADA never deletes, trashes, shares or changes permissions on your files** — the only
   destructive operation available is *deleting an employee record*, which the admin must
   confirm explicitly in the UI.
@@ -269,6 +295,21 @@ cd client && npm run build
 ```
 
 **Current results: server 10/10 passing, client 37/37 passing, production build clean.**
+
+API smoke test against the running Express server (no database required for these paths):
+
+```
+GET  /api/health                    -> 200  {"status":"ok",...}
+POST /api/phone/pair                -> 401  Authentication required.
+POST /api/phone/signal              -> 401  Authentication required.
+GET  /api/phone/session             -> 401  Authentication required.
+POST /api/phone/device/heartbeat    -> 401  This device is not paired.
+GET  /api/phone/device/signal       -> 401  This device is not paired.
+POST /api/phone/claim  {bad body}   -> 422  pairing_token: Required
+POST /api/phone/claim  (20 in 60 s) -> 429  Too many pairing attempts.
+POST /api/phone/claim  {valid body} -> 503  upstream_unreachable (sandbox has no route to *.supabase.co)
+GET  /api/nope                      -> 404  No route for GET /nope
+```
 
 The posture/gesture/tracker/predictor tests feed synthetic landmark sequences through the
 real classifiers — including a TDZ bug they caught in `classifyWindow`.
@@ -305,6 +346,12 @@ ticks, and all three use `delegate: 'GPU'` with an automatic CPU fallback.
 * `vite build` production bundle compiles cleanly.
 * Dev servers serve the app, the MediaPipe wasm runtime, the `.task` models and the
   face-api weights, and the API health endpoint responds.
+* Phone-camera routes are mounted and behave correctly without a database: auth guards
+  (401), zod validation (422), the pairing rate limiter (429), unknown routes (404), and
+  a graceful `503 upstream_unreachable` when Supabase cannot be reached.
+* `qrcode-generator` encodes the pairing URL (37 modules for a 76-character link).
+* Both migrations applied to the live Supabase project; `camera_sessions` and
+  `camera_signals` confirmed with RLS enabled.
 
 **Not verifiable here — needs your Windows laptop**
 
@@ -320,6 +367,46 @@ degrading.
 
 ---
 
+## Errors found and fixed in the repair pass
+
+| # | Symptom | Cause | Fix |
+| --- | --- | --- | --- |
+| 1 | `api.put(...)` was not a function — Employees "Save" threw at runtime | `lib/api.js` never exposed `put` | added `put:` alongside `get/post/patch/del` |
+| 2 | No way to remove an uploaded photo | route did not exist | `DELETE /api/employees/:id/photo` clears the column, removes the object, audits |
+| 3 | Photo upload had no size/type validation client-side | validation lived only on the server | `lib/image.js` — JPG/JPEG/PNG/WEBP, 8 MB cap, clear per-cause messages |
+| 4 | Live Vision "Camera source" select did nothing | a database UUID was passed to `getUserMedia` as a browser `deviceId`, so it always silently fell back | real `enumerateDevices()` picker for Camera 01, and the DB id is now used only to attribute recognition events |
+| 5 | Phone routes collided with laptop routes (`/phone/signal` vs `/phone/phone/signal`) | device endpoints were mounted under a doubled prefix | renamed to `/phone/device/*` |
+| 6 | Stale QR codes stayed scannable after a new one was generated | pending sessions were never retired | `POST /pair` ends any still-pending session for the phone camera |
+| 7 | `Card` could not be a fullscreen target | function component, `ref` not forwarded | `forwardRef` on `Card` |
+| 8 | Login screen carried a tagline, marketing headline and decorative chips | filler (spec §1) | reduced to the product name and one factual sentence about local processing |
+
+Every `<button>` in `client/src/pages` and `client/src/components` was scanned: each one
+has an `onClick`, is `type="submit"`, or is associated with a `<form>` by id.
+
+---
+
+## New features in this release
+
+* **PHONE CAMERA (Camera 02)** — QR pairing on the laptop, mobile page at `/pair` with
+  permission request, front/rear switch, resolution select, start/stop, reconnect,
+  connection status, battery and network telemetry, preview and end-session.
+* **WebRTC video** with signalling over the existing HTTPS API (long-poll, no WebSocket,
+  no extra public port). Video is peer-to-peer on the local network.
+* **Short-lived pairing tokens** (5 min, single use) and 12-hour session tokens.
+* **Cameras page** — dedicated PHONE CAMERA section with QR, both feeds side by side,
+  switch main view, rename, activate/deactivate, disconnect device.
+* **Live Vision** — Camera 01 / Camera 02 switch, real capture-device picker, camera
+  connection status, and fullscreen on the individual feed and the whole dashboard.
+* **Fullscreen** with ESC exit on Live Vision and Cameras, preserving aspect ratio.
+* **Employee photo upload** — large drag-and-drop area, Browse, preview, change image,
+  remove image, upload progress, crop/reposition, saved to the employee record and shown
+  across the app. Uploaded photos are explicitly *not* facial templates.
+* **Registration** — sectioned form with plain-language validation, `Save employee` /
+  `Cancel`, loading and success states, and employee numbers generated by a database
+  sequence so duplicates are impossible.
+
+---
+
 ## Third-party assets
 
 | Asset | Source | Licence |
@@ -327,6 +414,7 @@ degrading.
 | `client/public/models/tiny_face_detector*`, `face_landmark_68_tiny*`, `face_recognition_model*` | [vladmandic/face-api](https://github.com/vladmandic/face-api) | MIT |
 | `client/public/models/pose_landmarker_lite.task`, `hand_landmarker.task` | MediaPipe (Google) model bundles | Apache-2.0 |
 | `client/public/mediapipe/wasm/*` | `@mediapipe/tasks-vision` | Apache-2.0 |
+| `qrcode-generator` (npm, 0 dependencies) | `qrcode-generator` | MIT |
 | Application code in this repository | — | see repository licence |
 
 ---

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Aperture, ShieldCheck, Fingerprint, Eye } from 'lucide-react';
+import { Aperture } from 'lucide-react';
 import { useAuth } from '../lib/auth.jsx';
 import { api } from '../lib/api.js';
 import { Field, Notice, Spinner } from '../components/ui.jsx';
@@ -58,32 +58,12 @@ export default function Login() {
             </div>
             <div>
               <div className="font-display text-lg font-semibold tracking-[0.18em] text-white">RADA AI VISION</div>
-              <div className="text-[10px] font-medium tracking-[0.3em] text-electric-400/80">SEE. RECOGNISE. UNDERSTAND.</div>
             </div>
           </div>
-          <h1 className="mt-8 font-display text-4xl font-semibold leading-tight text-white">
-            Real-time identity,
-            <br />
-            posture and movement
-            <br />
-            <span className="text-electric-400">intelligence.</span>
-          </h1>
-          <p className="mt-4 max-w-md text-sm leading-relaxed text-white/50">
-            Facial recognition, body-position analysis, gesture detection and short-horizon movement prediction — all
-            processed locally on your machine against your own Supabase employee database.
+          <p className="mt-6 max-w-md text-sm leading-relaxed text-white/50">
+            Facial recognition, body-position analysis, gesture detection and short-horizon movement prediction,
+            processed on this machine against your own Supabase employee database. No frames leave your deployment.
           </p>
-          <div className="mt-8 grid max-w-md grid-cols-3 gap-3">
-            {[
-              { icon: Eye, label: 'Face ID' },
-              { icon: Fingerprint, label: 'Posture' },
-              { icon: ShieldCheck, label: 'Encrypted' },
-            ].map(({ icon: Icon, label }) => (
-              <div key={label} className="glass flex flex-col items-center gap-2 px-3 py-4 text-center">
-                <Icon className="h-4 w-4 text-electric-400" strokeWidth={1.75} />
-                <span className="text-[11px] text-white/60">{label}</span>
-              </div>
-            ))}
-          </div>
         </div>
 
         <div className="glass-strong p-7">
