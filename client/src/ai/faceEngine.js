@@ -72,11 +72,18 @@ async function ensureTfReady() {
  * to change the path.
  */
 function configureWasmPaths() {
-  try {
-    faceapi.tf.setWasmPaths('/tfjs/');
-  } catch {
-    // already initialised, or a build without the export — ensureTfReady()
-    // will fall back to another backend
+  // `setWasmPaths` is exported both directly and on the bundled `tf`
+  // namespace depending on the build — accept either.
+  for (const owner of [faceapi.tf, faceapi]) {
+    try {
+      if (owner && typeof owner.setWasmPaths === 'function') {
+        owner.setWasmPaths('/tfjs/');
+        return;
+      }
+    } catch {
+      // already initialised, or a build without the export — ensureTfReady()
+      // will fall back to another backend
+    }
   }
 }
 
