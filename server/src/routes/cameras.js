@@ -12,6 +12,12 @@ const createSchema = z.object({
   camera_name: z.string().trim().min(2).max(80),
   location: z.string().trim().max(120).optional().nullable(),
   device_id: z.string().trim().max(200).optional().nullable(),
+  // Physical MediaDevices binding for this station: a USB webcam, capture
+  // card or the built-in camera. null = browser default. Kept separate from
+  // device_id, which stays the app-level source sentinel (rada.laptop /
+  // rada.phone) that the rest of the code keys off.
+  capture_device_id: z.string().trim().max(200).optional().nullable(),
+  capture_label: z.string().trim().max(160).optional().nullable(),
   camera_kind: z.enum(['webcam', 'usb', 'ip', 'virtual']).default('webcam'),
   width: z.number().int().min(160).max(3840).default(640),
   height: z.number().int().min(120).max(2160).default(480),

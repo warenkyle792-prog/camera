@@ -45,7 +45,7 @@ Browser (React + Vite)  ──►  Express API (Node.js)  ──►  Supabase Po
 | Node.js | 18.17+ (tested on 22) |
 | npm | 9+ |
 | Browser | Chrome / Edge 91+, Firefox 89+, Safari 16.4+ |
-| Camera | one webcam (Camera 01) + one phone on the same Wi-Fi (Camera 02) |
+| Camera | two stations — Camera 01 (entrance) and Camera 02 (exit). Each binds a built-in webcam, a **USB webcam** or a **capture card**, or the phone on the same Wi-Fi |
 | Supabase | a project you control (free tier is fine) |
 
 No GPU, no paid AI APIs, no cloud inference. Face detection and embedding extraction run
@@ -63,6 +63,7 @@ Apply **all three** migrations in order (Supabase Dashboard → SQL Editor → R
 1. [`supabase/migrations/0001_rada_core.sql`](supabase/migrations/0001_rada_core.sql)
 2. [`supabase/migrations/0002_camera_sessions.sql`](supabase/migrations/0002_camera_sessions.sql)
 3. [`supabase/migrations/0003_attendance.sql`](supabase/migrations/0003_attendance.sql)
+4. [`supabase/migrations/0004_capture_devices.sql`](supabase/migrations/0004_capture_devices.sql) — `cameras.capture_device_id` / `capture_label`, the physical binding for each station
 
 * `0001` — `user_accounts`, `employees`, `face_templates`, `cameras`,
   `recognition_events`, `activity_events`, `predictions`, `audit_logs`,
@@ -121,7 +122,12 @@ Only signalling travels through the API — video is peer-to-peer.
 3. **Employees → Enrol faces** — capture ≥ 5 quality samples and save. The employee must
    have granted consent first.
 4. **Cameras** — Camera 01 is the entrance, Camera 02 is the exit. Assign each its
-   attendance role. Pair the phone by scanning the QR code.
+   attendance role, then choose its **capture device**: the built-in webcam, any USB
+   webcam, or a capture card plugged into this machine. Grant camera access once —
+   browsers hide device names until the site is allowed to see them. Camera 02 can
+   stay on the paired phone instead (scan the QR code to pair). A binding is saved
+   to the camera record, so it survives a reload; unplug the device and the station
+   reports `DEVICE UNPLUGGED`, plug it back in and it reconnects on its own.
 5. **Live Camera → Start cameras**. When an enrolled employee stands at the entrance:
 
    ```
@@ -156,7 +162,8 @@ camera/
 ├── supabase/migrations/
 │   ├── 0001_rada_core.sql
 │   ├── 0002_camera_sessions.sql
-│   └── 0003_attendance.sql           # shifts, attendance, attendance_events
+│   ├── 0003_attendance.sql           # shifts, attendance, attendance_events
+│   └── 0004_capture_devices.sql      # physical capture device bound per station
 ├── server/                           # Express API
 │   └── src/
 │       ├── lib/
@@ -261,7 +268,8 @@ original values, the new values, the reason and the timestamp in `audit_logs` an
 | Employees | `pages/Employees.jsx` — search, filter, profile, edit, change shift, deactivate, delete, attendance history |
 | Attendance records | `pages/Attendance.jsx` — filters, manual clock-in/out, timestamp corrections |
 | Reports | `pages/Reports.jsx` + `routes/reports.js` — employee/department/date/week/month/shift/status, arrival, departure, duration, late, early, overtime, **CSV and Excel** |
-| Live Camera | `pages/LiveVision.jsx` — Camera 01 (entrance, webcam) and Camera 02 (exit, paired phone), both live at once, role selector, fullscreen |
+| Live Camera | `pages/LiveVision.jsx` — Camera 01 (entrance) and Camera 02 (exit), both live at once, role selector, fullscreen |
+| Hardware connectors | `lib/videoDevices.js` — `useVideoDevices()` enumerates every `videoinput` (built-in webcam, USB webcam, capture card), listens for `devicechange`, and unlocks device labels on demand; `isDeviceMissing()` flags an unplugged binding. Bound per station in `pages/Cameras.jsx`, read back by `pages/LiveVision.jsx` through `cameras.capture_device_id` |
 | Phone camera (Camera 02) | `pages/Cameras.jsx` QR → `pages/Pair.jsx` → `lib/phoneLink.js` WebRTC → `routes/phone.js` |
 | Fullscreen | `lib/fullscreen.js` — per-feed and whole-dashboard, ESC to exit |
 | Consent & biometrics | per-employee consent control, withdrawal deletes the template immediately, alternative ID for non-consenting employees |

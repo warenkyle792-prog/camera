@@ -13,12 +13,15 @@ import {
   Link2Off,
   QrCode as QrIcon,
   CheckCircle2,
+  Usb,
+  Video,
 } from 'lucide-react';
 import { Badge, Notice, Loading } from '../components/ui.jsx';
 import QrCode from '../components/QrCode.jsx';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { phoneLink } from '../lib/phoneLink.js';
+import { useVideoDevices, isDeviceMissing } from '../lib/videoDevices.js';
 import { toggleFullscreen, useIsFullscreen } from '../lib/fullscreen.js';
 
 const LAPTOP_DEVICE = 'rada.laptop';
@@ -26,49 +29,100 @@ const PHONE_DEVICE = 'rada.phone';
 const PHONE_CAMERA_NAME = 'PHONE — MOBILE';
 const LAPTOP_CAMERA_NAME = 'LAPTOP — WEBCAM';
 
-/** Laptop webcam (Camera 01). Independent from the phone feed (Camera 02). */
-function useLaptopCamera() {
+/**
+ * Local capture for one wired station.
+ *
+ * `deviceId` null/undefined opens the browser's default camera; a concrete id
+ * binds a specific USB webcam or capture card. Changing `deviceId` while live
+ * hot-swaps the device, and a device that disappears retries whenever the
+ * browser reports `devicechange` — so unplugging and replugging a USB camera
+ * recovers on its own instead of leaving a dead tile.
+ */
+function useLocalCamera(deviceId) {
   const [stream, setStream] = useState(null);
-  const [state, setState] = useState('idle'); // idle | requesting | live | denied | unsupported | error
+  const [state, setState] = useState('idle'); // idle | requesting | live | missing | denied | unsupported | error
   const [error, setError] = useState(null);
+  const [wanted, setWanted] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
-  const start = useCallback(async () => {
-    if (state === 'requesting' || state === 'live') return;
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setState('unsupported');
-      setError('This browser does not expose camera APIs to web pages. Camera 01 is unavailable here.');
-      return;
-    }
-    setState('requesting');
+  const start = useCallback(() => {
     setError(null);
-    try {
-      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
-      setStream(s);
-      setState('live');
-    } catch (err) {
-      if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
-        setState('denied');
-        setError('Camera permission was denied. Allow camera access for this site, then start the camera again.');
-      } else {
-        setState('error');
-        setError(`Camera 01 could not start: ${err.message}`);
-      }
-    }
-  }, [state]);
-
-  const stop = useCallback(() => {
-    setStream((current) => {
-      current?.getTracks().forEach((t) => t.stop());
-      return null;
-    });
-    setState('idle');
+    setWanted(true);
   }, []);
 
-  // Release the hardware whenever the stream is replaced or the page unloads.
+  const stop = useCallback(() => {
+    setWanted(false);
+    setStream(null);
+    setState('idle');
+    setError(null);
+  }, []);
+
+  // A missing device only has a chance to come back when the machine changes.
   useEffect(() => {
-    if (!stream) return undefined;
-    return () => stream.getTracks().forEach((t) => t.stop());
-  }, [stream]);
+    if (state !== 'missing') return undefined;
+    const onChange = () => setAttempt((n) => n + 1);
+    navigator.mediaDevices?.addEventListener?.('devicechange', onChange);
+    return () => navigator.mediaDevices?.removeEventListener?.('devicechange', onChange);
+  }, [state]);
+
+  useEffect(() => {
+    if (!wanted) return undefined;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setState('unsupported');
+      setError('This browser does not expose camera APIs to web pages. This station is unavailable here.');
+      return undefined;
+    }
+
+    let cancelled = false;
+    let acquired = null;
+    setState('requesting');
+    setError(null);
+    setStream(null);
+
+    (async () => {
+      try {
+        acquired = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: deviceId
+            ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
+            : { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+        });
+      } catch (err) {
+        if (cancelled) return;
+        if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+          setState('denied');
+          setError('Camera permission was denied. Allow camera access for this site, then start the camera again.');
+        } else if (
+          err?.name === 'OverconstrainedError' ||
+          err?.name === 'NotFoundError' ||
+          err?.name === 'DevicesNotFoundError'
+        ) {
+          setState('missing');
+          setError(
+            deviceId
+              ? 'That capture device is not connected. Plug it back in — this station reconnects on its own.'
+              : 'No camera is available on this device.'
+          );
+        } else {
+          setState('error');
+          setError(`Camera could not start: ${err.message}`);
+        }
+        return;
+      }
+      if (cancelled) {
+        acquired?.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      setStream(acquired);
+      setState('live');
+    })();
+
+    // Releasing on every re-run covers device hot-swaps and unmount alike.
+    return () => {
+      cancelled = true;
+      acquired?.getTracks().forEach((t) => t.stop());
+    };
+  }, [wanted, deviceId, attempt]);
 
   return { stream, state, error, start, stop };
 }
@@ -142,7 +196,21 @@ export default function Cameras() {
   const [phoneError, setPhoneError] = useState(null);
   const [phone, setPhone] = useState(() => phoneLink.getState());
 
-  const laptop = useLaptopCamera();
+  const { devices: videoDevices, permission: camPermission, ensurePermission: ensureCamPermission } =
+    useVideoDevices();
+
+  // Stations are identified by their source sentinel (rada.laptop /
+  // rada.phone); the physical binding — a USB webcam or capture card — lives
+  // in capture_device_id and is what these hooks actually open.
+  const entranceRec = cameras.find((c) => c.device_id === LAPTOP_DEVICE) || null;
+  const exitRec = cameras.find((c) => c.device_id === PHONE_DEVICE) || null;
+  const entranceDeviceId = entranceRec?.capture_device_id || null;
+  const exitDeviceId = exitRec?.capture_device_id || null;
+  const exitIsWired = Boolean(exitRec && exitDeviceId);
+
+  const entrance = useLocalCamera(entranceDeviceId);
+  const exitWired = useLocalCamera(exitIsWired ? exitDeviceId : null);
+
   const dashRef = useRef(null);
   const dashFullscreen = useIsFullscreen(dashRef);
   const ensuredRef = useRef(false);
@@ -264,6 +332,28 @@ export default function Cameras() {
     }
   }
 
+  /**
+   * Bind a station to a physical capture device — a USB webcam or a capture
+   * card plugged into this machine — or clear the binding to send it back to
+   * its default source (the browser's default camera, or the paired phone).
+   */
+  async function bindCapture(cam, value) {
+    const device = videoDevices.find((d) => d.deviceId === value) || null;
+    const isExit = cam.device_id === PHONE_DEVICE;
+    const body = value
+      ? { capture_device_id: value, capture_label: device?.label || cam.capture_label || null }
+      : { capture_device_id: null, capture_label: null, camera_kind: isExit ? 'virtual' : 'webcam' };
+    await patchCamera(
+      cam.id,
+      body,
+      value
+        ? `${cam.camera_name} bound to ${device?.label || 'the selected capture device'}.`
+        : isExit
+          ? `${cam.camera_name} is back on the paired phone.`
+          : `${cam.camera_name} is back on the default camera.`
+    );
+  }
+
   async function disconnectPhone() {
     setNotice(null);
     try {
@@ -276,29 +366,63 @@ export default function Cameras() {
 
   const main = cameras.find((c) => c.id === mainId) || null;
   const mainIsPhone = main?.device_id === PHONE_DEVICE;
-  const mainIsLaptop = !main || main.device_id === LAPTOP_DEVICE;
   const side = cameras.find((c) => c.id !== mainId && (c.device_id === LAPTOP_DEVICE || c.device_id === PHONE_DEVICE)) || null;
 
-  const laptopStream = laptop.stream;
+  const laptopStream = entrance.stream;
   const phoneStream = phone.status === 'connected' ? phone.stream : null;
 
-  const mainStream = mainIsPhone ? phoneStream : mainIsLaptop ? laptopStream : null;
-  const sideStream = side?.device_id === PHONE_DEVICE ? phoneStream : side?.device_id === LAPTOP_DEVICE ? laptopStream : null;
+  /**
+   * Which pixels a camera record should show. A bound capture device wins:
+   * once the exit station is wired to a USB camera it stops using the phone
+   * feed, and the entrance uses whatever hardware is selected for it.
+   */
+  const streamFor = (cam) => {
+    if (!cam) return null;
+    if (cam.id === exitRec?.id) return exitIsWired ? exitWired.stream : phoneStream;
+    if (cam.id === entranceRec?.id) return laptopStream;
+    return null;
+  };
+
+  /**
+   * The local (non-phone) capture backing a station. The exit station returns
+   * null while it is still on the phone — that feed comes from WebRTC, not
+   * from a device this browser opens.
+   */
+  const localFor = (cam) => {
+    if (!cam) return null;
+    if (cam.id === exitRec?.id) return exitIsWired ? exitWired : null;
+    if (cam.id === entranceRec?.id) return entrance;
+    return null;
+  };
+
+  const mainStream = streamFor(main);
+  const sideStream = streamFor(side);
+  const mainLocal = localFor(main);
+
+  const localStatus = (src, cam) => {
+    if (src.state === 'live') return { text: 'LIVE — CONNECTED', tone: 'success' };
+    if (src.state === 'requesting') return { text: 'STARTING…', tone: 'warn' };
+    if (src.state === 'missing') return { text: 'DEVICE UNPLUGGED', tone: 'warn' };
+    if (src.state === 'denied') return { text: 'PERMISSION NEEDED', tone: 'danger' };
+    if (src.state === 'error' || src.state === 'unsupported') return { text: 'ERROR', tone: 'danger' };
+    return { text: cam.status === 'active' ? 'STANDBY' : 'INACTIVE', tone: cam.status === 'active' ? 'info' : 'neutral' };
+  };
 
   const statusFor = (cam) => {
-    if (cam?.device_id === PHONE_DEVICE) {
+    if (!cam) return { text: 'INACTIVE', tone: 'neutral' };
+    if (cam.id === exitRec?.id) {
+      if (exitIsWired) return localStatus(exitWired, cam);
       if (phone.status === 'connected') return { text: 'LIVE — CONNECTED', tone: 'success' };
       if (phone.status === 'pairing') return { text: 'WAITING TO PAIR', tone: 'warn' };
       if (phone.status === 'connecting') return { text: 'CONNECTING', tone: 'info' };
       return { text: 'NOT PAIRED', tone: 'neutral' };
     }
-    if (cam?.device_id === LAPTOP_DEVICE) {
-      if (laptop.state === 'live') return { text: 'LIVE — CONNECTED', tone: 'success' };
-      if (laptop.state === 'requesting') return { text: 'STARTING…', tone: 'warn' };
-      return { text: cam.status === 'active' ? 'STANDBY' : 'INACTIVE', tone: cam.status === 'active' ? 'info' : 'neutral' };
-    }
-    return cam?.status === 'active' ? { text: 'ACTIVE', tone: 'info' } : { text: 'INACTIVE', tone: 'neutral' };
+    if (cam.id === entranceRec?.id) return localStatus(entrance, cam);
+    return cam.status === 'active' ? { text: 'ACTIVE', tone: 'info' } : { text: 'INACTIVE', tone: 'neutral' };
   };
+
+  /** A bound USB webcam or capture card is not a selfie camera — don't mirror it. */
+  const isMirrored = (cam) => Boolean(cam) && cam.device_id !== PHONE_DEVICE && !cam.capture_device_id;
 
   function switchMainView() {
     if (!side) return;
@@ -478,10 +602,13 @@ export default function Cameras() {
           <FeedTile
             stream={mainStream}
             fallbackText={
-              mainIsLaptop
-                ? laptop.state === 'denied' || laptop.state === 'unsupported'
-                  ? laptop.error
-                  : 'Camera 01 is off. Press Start camera below.'
+              mainLocal
+                ? mainLocal.state === 'denied' ||
+                  mainLocal.state === 'unsupported' ||
+                  mainLocal.state === 'missing' ||
+                  mainLocal.state === 'error'
+                  ? mainLocal.error || 'This station has no live stream.'
+                  : 'This camera is off. Press Start camera below.'
                 : mainIsPhone
                   ? phone.status === 'connected'
                     ? 'Camera 02 is paired but not streaming yet.'
@@ -494,23 +621,27 @@ export default function Cameras() {
                 : `${main?.camera_name ?? 'CAMERA'} — ${statusFor(main).text}`
             }
             tone={mainStream ? 'success' : statusFor(main).tone === 'warn' ? 'warn' : 'neutral'}
-            mirrored={!mainIsPhone}
+            mirrored={isMirrored(main)}
             actions={
-              mainIsLaptop ? (
-                laptop.state === 'live' ? (
-                  <button className="btn-danger !px-2.5 !py-1 !text-[11px]" onClick={laptop.stop}>
+              mainLocal ? (
+                mainLocal.state === 'live' ? (
+                  <button className="btn-danger !px-2.5 !py-1 !text-[11px]" onClick={mainLocal.stop}>
                     Stop
                   </button>
                 ) : (
-                  <button className="btn-primary !px-2.5 !py-1 !text-[11px]" onClick={laptop.start} disabled={laptop.state === 'requesting'}>
-                    {laptop.state === 'requesting' ? 'Starting…' : 'Start camera'}
+                  <button
+                    className="btn-primary !px-2.5 !py-1 !text-[11px]"
+                    onClick={mainLocal.start}
+                    disabled={mainLocal.state === 'requesting'}
+                  >
+                    {mainLocal.state === 'requesting' ? 'Starting…' : 'Start camera'}
                   </button>
                 )
               ) : null
             }
           />
 
-          {laptop.error && mainIsLaptop ? <Notice tone="danger">{laptop.error}</Notice> : null}
+          {mainLocal?.error ? <Notice tone="danger">{mainLocal.error}</Notice> : null}
 
           {side ? (
             <div>
@@ -520,11 +651,11 @@ export default function Cameras() {
               </div>
               <FeedTile
                 stream={sideStream}
-                mirrored={side.device_id !== PHONE_DEVICE}
+                mirrored={isMirrored(side)}
                 fallbackText={
-                  side.device_id === PHONE_DEVICE
+                  side.id === exitRec?.id && !exitIsWired
                     ? 'Pair a phone to see Camera 02 here.'
-                    : 'Camera 01 is off.'
+                    : `${side.camera_name} is off.`
                 }
                 statusText={`${side.camera_name} — ${sideStream ? 'LIVE' : statusFor(side).text}`}
                 tone={sideStream ? 'success' : 'neutral'}
@@ -536,6 +667,17 @@ export default function Cameras() {
         {/* inventory */}
         <div className="space-y-3">
           <h2 className="text-sm font-semibold tracking-wide">Devices</h2>
+          {canOperate && camPermission !== 'granted' ? (
+            <div className="rounded-xl border border-white/[0.07] bg-white/[0.03] px-3 py-2.5 text-[11px] leading-relaxed text-white/55">
+              <p className="mb-2">
+                Browsers keep camera names hidden until this site is allowed to see them. Grant access to list the USB
+                webcams and capture cards plugged into this machine.
+              </p>
+              <button className="btn-ghost !py-1 !text-[11px]" onClick={ensureCamPermission}>
+                <Video className="h-3.5 w-3.5" /> Allow camera access
+              </button>
+            </div>
+          ) : null}
           <div className="space-y-2">
             {cameras.map((cam) => {
               const st = statusFor(cam);
@@ -604,6 +746,45 @@ export default function Cameras() {
                           <option value="general">General (no attendance)</option>
                         </select>
                       </label>
+
+                      {/* Hardware connector: which physical video input this
+                          station is bound to. Only the two station records get
+                          one — every other camera has no local capture. */}
+                      {cam.device_id === LAPTOP_DEVICE || cam.device_id === PHONE_DEVICE ? (
+                        <div className="mt-2 space-y-1.5">
+                          <label className="flex items-center gap-2 text-[11px] text-white/45">
+                            <Usb className="h-3 w-3 shrink-0" />
+                            Capture device
+                            <select
+                              className="rounded-lg border border-white/10 bg-ink-900 px-2 py-1 text-[11px] text-white/80 outline-none"
+                              value={cam.capture_device_id || ''}
+                              disabled={!canOperate || busyId === cam.id}
+                              onChange={(e) => bindCapture(cam, e.target.value)}
+                              title="USB webcams and capture cards listed here once this site has camera permission."
+                            >
+                              {cam.device_id === PHONE_DEVICE ? (
+                                <option value="">Paired phone (Camera 02)</option>
+                              ) : (
+                                <option value="">Default camera</option>
+                              )}
+                              {videoDevices.map((d, i) => (
+                                <option key={d.deviceId || i} value={d.deviceId}>
+                                  {d.label || `Camera ${i + 1}`}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          {cam.capture_device_id && isDeviceMissing(cam.capture_device_id, videoDevices) ? (
+                            <p className="flex items-start gap-1.5 text-[11px] leading-relaxed text-amber-300/90">
+                              <Video className="mt-0.5 h-3 w-3 shrink-0" />
+                              <span>
+                                {cam.capture_label || 'This device'} is unplugged — plug it back in and the station
+                                reconnects on its own.
+                              </span>
+                            </p>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       {canOperate && !isRenaming ? (

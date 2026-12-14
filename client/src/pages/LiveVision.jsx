@@ -99,7 +99,10 @@ function FeedTile({ slot, title, camera, stream, deviceId, settings, onAttendanc
       }
       engine.setCameraId(camera?.id ?? null);
       if (engine.modelProgress.face !== 'ready') await engine.prepare();
-      if (slot === '02') {
+      // Slot 02 is the phone feed — unless the exit station has been bound to
+      // a USB webcam or capture card, in which case it opens that device like
+      // any other local camera.
+      if (slot === '02' && !deviceId) {
         if (!stream) throw new Error('Camera 02 is not connected. Pair the phone on the Cameras page first.');
         await engine.attachStream(stream);
       } else {
@@ -282,6 +285,36 @@ export default function LiveCamera() {
       .catch((err) => setPageError(err.message));
   }, []);
 
+  // The Cameras page owns the persisted hardware binding. Both stations read
+  // the same record, so this picker must follow it rather than keep its own
+  // copy — otherwise a USB camera bound on Cameras would be ignored here.
+  const entranceRec = cameras.find((c) => c.device_id === LAPTOP_DEVICE) || null;
+  const exitRec = cameras.find((c) => c.device_id === PHONE_DEVICE) || null;
+  const exitDeviceId = exitRec?.capture_device_id || '';
+  const exitIsWired = Boolean(exitDeviceId);
+
+  useEffect(() => {
+    setDeviceId(entranceRec?.capture_device_id || '');
+  }, [entranceRec?.capture_device_id]);
+
+  const changeCapture = async (value) => {
+    const previous = entranceRec?.capture_device_id || '';
+    setDeviceId(value);
+    if (!entranceRec) return;
+    try {
+      const device = devices.find((d) => d.deviceId === value) || null;
+      await api.patch(`/cameras/${entranceRec.id}`, {
+        capture_device_id: value || null,
+        capture_label: value ? device?.label || entranceRec.capture_label || null : null,
+        ...(value ? {} : { camera_kind: 'webcam' }),
+      });
+      loadCameras();
+    } catch (err) {
+      setDeviceId(previous);
+      setPageError(err.message);
+    }
+  };
+
   useEffect(() => {
     let alive = true;
     Promise.all([api.get('/cameras'), api.get('/settings')])
@@ -458,8 +491,8 @@ export default function LiveCamera() {
           slot="02"
           title={CAMERA_02_NAME}
           camera={cameraFor('02')}
-          stream={phone.stream ?? null}
-          deviceId=""
+          stream={exitIsWired ? null : phone.stream ?? null}
+          deviceId={exitDeviceId}
           settings={settings}
           running={running['02']}
           onToggle={setRunningFor}
@@ -480,7 +513,7 @@ export default function LiveCamera() {
           <select
             className="field"
             value={deviceId}
-            onChange={(e) => setDeviceId(e.target.value)}
+            onChange={(e) => changeCapture(e.target.value)}
             disabled={running['01']}
           >
             <option value="">Default camera</option>
@@ -491,8 +524,10 @@ export default function LiveCamera() {
             ))}
           </select>
           <p className="mt-3 text-[11px] leading-relaxed text-white/40">
-            Camera 02 streams from the paired phone over WebRTC on the same network.{' '}
-            {phoneReady ? (
+            {exitIsWired
+              ? 'Camera 02 is bound to a wired capture device on this machine, so the phone feed is not used.'
+              : 'Camera 02 streams from the paired phone over WebRTC on the same network.'}{' '}
+            {exitIsWired ? null : phoneReady ? (
               <span className="text-emerald-300">
                 Connected — {phone.session?.camera?.camera_name || 'PHONE — MOBILE'}.
               </span>
