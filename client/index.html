@@ -9,12 +9,107 @@
       content="RADA — RECOGNISE. RECORD. MANAGE. AI employee attendance: facial recognition, shift management and attendance reporting, processed on this machine."
     />
     <title>RADA AI VISION</title>
+
+    <!--
+      Fonts are loaded without blocking first paint. A plain
+      <link rel="stylesheet"> to a third-party host sits in <head> and holds
+      the page blank until it answers — on a network that cannot reach
+      fonts.googleapis.com the page never paints at all. `media="print"`
+      makes the request non-render-blocking; onload swaps it back to
+      `all`. <noscript> keeps the stylesheet for browsers without onload.
+    -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
+      rel="preload"
+      as="style"
       href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
-      rel="stylesheet"
     />
+    <link
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+    />
+    <noscript>
+      <link
+        rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+      />
+    </noscript>
+
+    <!--
+      Boot watchdog. Runs before any module script, so it survives the bundle
+      failing to load, failing to parse, or throwing on import. If #root is
+      still empty after 6 seconds it paints a diagnostic instead of leaving a
+      blank page — and it carries whatever the global error handlers caught.
+    -->
+    <script>
+      (function () {
+        window.__radaBoot = { error: null, mounted: false };
+        var painted = false;
+
+        function esc(s) {
+          return String(s)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+        }
+
+        function fail(message) {
+          if (painted) return;
+          var root = document.getElementById('root');
+          if (!root || root.firstChild) return; // React mounted — leave it alone
+          painted = true;
+          root.innerHTML =
+            '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;' +
+            'background:#05070b;color:#fff;font-family:Inter,system-ui,sans-serif;padding:24px;text-align:center">' +
+            '<div style="max-width:560px">' +
+            '<div style="font-size:11px;letter-spacing:.24em;text-transform:uppercase;color:#94a3b8">RADA</div>' +
+            '<h1 style="font-size:22px;font-weight:600;margin:12px 0 8px">The application could not start</h1>' +
+            '<p style="font-size:14px;line-height:1.6;color:#cbd5e1;margin:0 0 14px">' +
+            esc(message || 'The application script did not load.') +
+            '</p>' +
+            '<p style="font-size:13px;line-height:1.6;color:#94a3b8;margin:0">' +
+            'Open the browser console (F12 → Console) for the full error, then reload the page.' +
+            '</p>' +
+            '</div></div>';
+        }
+
+        window.addEventListener(
+          'error',
+          function (e) {
+            var m = (e && e.message) || 'Script error';
+            window.__radaBoot.error = m;
+            // A stylesheet/module that never arrived reports no message at all.
+            if (!e || (!e.message && e.target && e.target.href)) {
+              m = 'A required file failed to load: ' + (e.target && e.target.href);
+            }
+            fail(m);
+          },
+          true
+        );
+
+        window.addEventListener('unhandledrejection', function (e) {
+          var r = e && e.reason;
+          var m = (r && (r.message || String(r))) || 'Unhandled promise rejection';
+          window.__radaBoot.error = m;
+          fail(m);
+        });
+
+        setTimeout(function () {
+          if (window.__radaBoot.mounted) return;
+          fail(
+            window.__radaBoot.error ||
+              'The application script did not load. On a slow connection the bundle can take a while — if this message stays, something is blocking it.'
+          );
+          // Generous window: the bundle is ~1.7 MB, so a slow link must not be
+          // mistaken for a failure. A genuine load/parse error paints instantly
+          // through the `error` handler above; this is only the silent case.
+        }, 20000);
+      })();
+    </script>
+
     <!-- face-api weights and the tf.js wasm backend are served from
          /models and /tfjs so recognition runs fully offline. -->
   </head>
