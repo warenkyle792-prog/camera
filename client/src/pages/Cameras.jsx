@@ -219,20 +219,33 @@ export default function Cameras() {
   }, []);
 
   useEffect(() => {
-    if (!pairing) return undefined;
+    // `phone.pairingExpiresAt` covers a reload during a live pairing window,
+    // where the local `pairing` row from POST /phone/pair is gone but the code
+    // is still valid.
+    const expiresAt = pairing?.expires_at || phone.pairingExpiresAt;
+    if (!expiresAt) return undefined;
     const update = () => {
-      const left = Math.max(0, Math.ceil((Date.parse(pairing.expires_at) - Date.now()) / 1000));
+      const left = Math.max(0, Math.ceil((Date.parse(expiresAt) - Date.now()) / 1000));
       setCountdown(left);
       if (left <= 0) setPairing(null);
     };
     update();
     const id = setInterval(update, 1000);
     return () => clearInterval(id);
-  }, [pairing]);
+  }, [pairing, phone.pairingExpiresAt]);
 
   useEffect(() => {
-    if (phone.session && phone.status !== 'ended') setPairing(null);
-  }, [phone.session, phone.status]);
+    // POST /api/phone/pair CREATES the session row with status 'pending', so
+    // `phone.session` is already truthy the instant the code is minted. The
+    // old guard cleared on any session, which deleted the QR the moment it
+    // appeared and fell through to "This pairing code is no longer on screen."
+    // Only a claimed (active) or ended session supersedes the code on screen.
+    if (phone.session && phone.session.status !== 'pending') setPairing(null);
+  }, [phone.session]);
+
+  // phoneLink owns the token too — it survives a reload, the local row does not.
+  const qrToken = phone.pairingToken || pairing?.pairing_token || null;
+  const qrValue = qrToken ? `${window.location.origin}/pair?t=${qrToken}` : null;
 
   /* ---------------- actions ---------------- */
 
@@ -391,7 +404,7 @@ export default function Cameras() {
               ) : null}
             </div>
 
-            {phone.status === 'pairing' && !pairing?.pairing_token ? (
+            {phone.status === 'pairing' && !qrValue ? (
               <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/10 px-4 py-6 text-center">
                 <p className="text-xs text-white/55">This pairing code is no longer on screen.</p>
                 {canOperate ? (
@@ -402,7 +415,7 @@ export default function Cameras() {
               </div>
             ) : phone.status === 'pairing' ? (
               <div className="flex flex-col items-center gap-2">
-                <QrCode value={`${window.location.origin}/pair?t=${pairing.pairing_token}`} size={220} />
+                <QrCode value={qrValue} size={220} />
                 <p className="text-center text-[11px] leading-relaxed text-white/45">
                   Scan with the phone camera to open the Camera 02 page.
                 </p>
