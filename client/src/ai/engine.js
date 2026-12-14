@@ -1,32 +1,28 @@
 /**
- * RADA vision engine — orchestrates detection, tracking, recognition,
- * posture, gesture, movement analysis and prediction for every visible person.
+ * RADA vision engine — face detection, multi-face tracking and identity
+ * verification for the attendance cameras.
+ *
+ * This is deliberately narrow. RADA is an employee attendance system: it
+ * detects faces, keeps a stable track id per face while that face stays in
+ * view, matches the face against server-held encrypted templates, and reports
+ * the resulting attendance action. There is no pose skeleton, no hand
+ * tracking, no gesture classification, no activity labelling and no movement
+ * prediction anywhere in this pipeline.
  *
  * Everything runs locally in the browser. The only network calls are the
- * authenticated RADA API requests that match a face against server-held
- * encrypted templates and that append events to the activity history.
+ * authenticated `/api/recognition/match` requests that match a face against
+ * server-held encrypted templates.
  */
 import { loadFaceModels, detectFaces } from './faceEngine.js';
-import { initPose, detectPoses } from './poseEngine.js';
-import { initHands, detectHands } from './handEngine.js';
 import { MultiPersonTracker } from './tracker.js';
-import { PostureAnalyzer } from './posture.js';
-import { GestureTracker } from './gestures.js';
-import { MovementAnalyzer } from './movement.js';
-import { MovementPredictor } from './predictor.js';
 import { bboxCenter, dist2d } from './math.js';
 import { drawOverlay } from './draw.js';
 import { api } from '../lib/api.js';
 
 const VERIFY_INTERVAL_MS = 1200;
 const IDENTITY_TTL_MS = 25_000;
-/** Tracked this long with no match at all → report NOT VERIFIED on screen. */
+/** Tracked this long with no match at all → report UNKNOWN PERSON on screen. */
 const UNKNOWN_GRACE_MS = 4000;
-/** Keep the last good result briefly when a single frame's inference throws. */
-const STALE_RESULT_MS = 600;
-const ACTIVITY_LOG_GAP_MS = 6000;
-const PREDICTION_LOG_GAP_MS = 9000;
-const ACTIVITY_FLUSH_MS = 1500;
 
 const DEFAULT_SETTINGS = {
   'processing.target_fps': 12,
@@ -39,40 +35,32 @@ function newPersonState(id) {
   return {
     id,
     firstSeenAt: 0,
+    lastSeenAt: 0,
     bbox: { x: 0, y: 0, w: 0, h: 0 },
-    landmarks: null,
-    headAnchor: null,
-    hands: [],
     faceBox: null,
+    headAnchor: null,
     identity: { status: 'pending', employee: null, score: null, at: 0 },
-    activity: 'Unknown',
-    activityConfidence: 0,
-    activityStartedAt: 0,
-    movement: 'Stationary',
-    movementConfidence: 0,
-    gesture: 'None',
-    gestureConfidence: 0,
-    prediction: null,
-    posture: new PostureAnalyzer(),
-    gestureTracker: new GestureTracker(),
-    movementAnalyzer: new MovementAnalyzer(),
-    predictor: new MovementPredictor(),
     lastVerifyAt: 0,
-    lastActivityLogAt: 0,
-    lastLoggedActivity: null,
-    lastPredictionLogAt: 0,
-    lastLoggedPrediction: null,
-    liveness: { frames: 0, blinks: 0, lastEar: 0.3, staticFrames: 0, suspect: false },
+    lastAttendance: null,
+    /**
+     * False until the attendance side of this track is settled. Without this
+     * the engine would stop re-verifying as soon as the identity went fresh,
+     * and the `attendance.confirm_ms` window would never be allowed to elapse
+     * — the clock-in would simply never fire.
+     */
+    attendanceResolved: false,
   };
 }
 
 export class VisionEngine {
-  constructor({ video, canvas, onStatus, onPeople }) {
+  constructor({ video, canvas, onStatus, onPeople, onAttendance }) {
     this.video = video;
     this.streamOwned = true;
     this.canvas = canvas;
     this.onStatus = onStatus ?? (() => {});
     this.onPeople = onPeople ?? (() => {});
+    /** Fired whenever an entrance/exit camera actually records attendance. */
+    this.onAttendance = onAttendance ?? (() => {});
     this.settings = { ...DEFAULT_SETTINGS };
     this.sessionId = `s-${Math.random().toString(36).slice(2, 10)}`;
     this.cameraId = null;
@@ -83,26 +71,20 @@ export class VisionEngine {
     this.raf = 0;
     this.frameCount = 0;
     this.lastTick = 0;
-    this.lastFlush = 0;
     this.fps = 0;
     this.fpsWindow = [];
 
     this.people = new Map();
-    this.tracker = new MultiPersonTracker({ maxAge: 25 });
-    this.pendingActivities = [];
-    this.pendingPredictions = [];
-    this.modelProgress = { face: 'idle', pose: 'idle', hands: 'idle' };
+    // Face boxes are small, so centre-gating must be much tighter than the
+    // whole-body default or two people side by side swap identities.
+    this.tracker = new MultiPersonTracker({ maxAge: 25, matchCenter: 0.14 });
+    this.modelProgress = { face: 'idle' };
     this.aiState = 'idle';
     this.lastError = null;
     this.workCanvas = null;
     this.workCtx = null;
     this.lastFaces = [];
-    this.lastHands = [];
-    this.lastPoses = [];
-    this.lastPoseAt = 0;
-    this.lastHandsAt = 0;
-    this.faceFrameDivider = 2;
-    this.handFrameDivider = 2;
+    this.faceFrameDivider = 1;
   }
 
   /* ------------------------------------------------------------------ */
@@ -110,30 +92,17 @@ export class VisionEngine {
   /* ------------------------------------------------------------------ */
 
   async prepare(onProgress) {
-    const steps = [
-      ['face', async () => {
-        await loadFaceModels();
-      }],
-      ['pose', async () => {
-        await initPose();
-      }],
-      ['hands', async () => {
-        await initHands();
-      }],
-    ];
-    for (const [key, run] of steps) {
-      this.modelProgress[key] = 'loading';
+    this.modelProgress = { face: 'loading' };
+    onProgress?.({ ...this.modelProgress });
+    try {
+      await loadFaceModels();
+      this.modelProgress.face = 'ready';
+    } catch (err) {
+      this.modelProgress.face = 'error';
+      this.lastError = `Face model failed to load: ${err.message}`;
+      throw err;
+    } finally {
       onProgress?.({ ...this.modelProgress });
-      try {
-        await run();
-        this.modelProgress[key] = 'ready';
-      } catch (err) {
-        this.modelProgress[key] = 'error';
-        this.lastError = `${key} model failed to load: ${err.message}`;
-        throw err;
-      } finally {
-        onProgress?.({ ...this.modelProgress });
-      }
     }
     this.aiState = 'ready';
     onProgress?.({ ...this.modelProgress });
@@ -166,14 +135,7 @@ export class VisionEngine {
       }
     }
     this.video.srcObject = this.stream;
-    await new Promise((resolve) => {
-      const onMeta = () => {
-        this.video.removeEventListener('loadedmetadata', onMeta);
-        resolve();
-      };
-      this.video.addEventListener('loadedmetadata', onMeta);
-      if (this.video.readyState >= 1) resolve();
-    });
+    await this.awaitMetadata();
     await this.video.play().catch(() => {});
     this.onStatus({ camera: 'active', ai: this.aiState, fps: 0 });
     return true;
@@ -189,7 +151,14 @@ export class VisionEngine {
     this.stream = stream;
     this.streamOwned = false;
     this.video.srcObject = stream;
-    await new Promise((resolve) => {
+    await this.awaitMetadata();
+    await this.video.play().catch(() => {});
+    this.onStatus({ camera: 'active', ai: this.aiState, fps: 0 });
+    return true;
+  }
+
+  awaitMetadata() {
+    return new Promise((resolve) => {
       const onMeta = () => {
         this.video.removeEventListener('loadedmetadata', onMeta);
         resolve();
@@ -197,9 +166,6 @@ export class VisionEngine {
       this.video.addEventListener('loadedmetadata', onMeta);
       if (this.video.readyState >= 1) resolve();
     });
-    await this.video.play().catch(() => {});
-    this.onStatus({ camera: 'active', ai: this.aiState, fps: 0 });
-    return true;
   }
 
   stopCamera() {
@@ -307,20 +273,7 @@ export class VisionEngine {
     const source = this.work();
     const now = performance.now();
 
-    // --- pose (every processed frame) -----------------------------------
-    // A single failing frame must not abort the whole pipeline: keep the last
-    // good result briefly so tracking, faces, hands and identity all continue.
-    let poses;
-    try {
-      poses = detectPoses(source, ts);
-      this.lastPoses = poses;
-      this.lastPoseAt = now;
-    } catch (err) {
-      this.lastError = `Pose detection failed: ${err.message}`;
-      poses = now - this.lastPoseAt < STALE_RESULT_MS ? this.lastPoses : [];
-    }
-
-    // --- faces (staggered) ----------------------------------------------
+    // --- faces ------------------------------------------------------------
     if (this.frameCount % this.faceFrameDivider === 0) {
       try {
         this.lastFaces = await detectFaces(source);
@@ -330,141 +283,46 @@ export class VisionEngine {
       }
     }
     const faces = this.lastFaces;
-
-    // --- hands (staggered) ----------------------------------------------
-    if (this.frameCount % this.handFrameDivider === 0) {
-      try {
-        this.lastHands = detectHands(source, ts);
-        this.lastHandsAt = now;
-      } catch (err) {
-        this.lastError = `Hand detection failed: ${err.message}`;
-        if (now - this.lastHandsAt > STALE_RESULT_MS) this.lastHands = [];
-      }
-    }
-    const hands = this.lastHands;
     this.frameCount += 1;
 
-    // --- tracking --------------------------------------------------------
-    const mapping = this.tracker.update(poses, { width: 1, height: 1 });
-    const trackByIndex = new Map();
-    for (const [index, id] of mapping) trackByIndex.set(index, id);
+    // --- tracking ---------------------------------------------------------
+    const mapping = this.tracker.update(
+      faces.map((f) => ({ bbox: f.box })),
+      { width: 1, height: 1 }
+    );
 
     const seen = new Set();
-
-    poses.forEach((pose, index) => {
-      const id = trackByIndex.get(index);
+    faces.forEach((face, index) => {
+      const id = mapping.get(index);
       if (id == null) return;
       seen.add(id);
+
       if (!this.people.has(id)) {
         const fresh = newPersonState(id);
         fresh.firstSeenAt = now;
         this.people.set(id, fresh);
       }
       const person = this.people.get(id);
-      const track = this.tracker.get(id);
-      person.bbox = pose.bbox;
-      person.landmarks = pose.landmarks;
-
-      const nose = pose.landmarks[0];
-      person.headAnchor =
-        nose && (nose.visibility ?? 1) > 0.35
-          ? { x: nose.x, y: nose.y }
-          : { x: pose.bbox.x + pose.bbox.w / 2, y: pose.bbox.y };
-
-      const speed = track ? Math.hypot(track.velocity.x, track.velocity.y) : 0;
-
-      // posture over a temporal window
-      const posture = person.posture.push({ t: now, landmarks: pose.landmarks, bbox: pose.bbox, speed });
-      if (posture && posture.activity !== 'Unknown') {
-        if (posture.activity !== person.activity) person.activityStartedAt = now;
-        person.activity = posture.activity;
-        person.activityConfidence = posture.confidence;
-      }
-
-      const mv = person.movementAnalyzer.push({ bbox: pose.bbox, t: now, speed });
-      person.movement = mv.movement;
-      person.movementConfidence = mv.confidence;
-
-      const L = pose.landmarks;
-      const hipL = L[23];
-      const hipR = L[24];
-      const kneeAngle =
-        estimateKneeAngle(hipL, L[25], L[27]) ?? estimateKneeAngle(hipR, L[26], L[28]) ?? 170;
-      const wristLeft = L[15] && (L[15].visibility ?? 1) > 0.35 ? L[15] : null;
-      const wristRight = L[16] && (L[16].visibility ?? 1) > 0.35 ? L[16] : null;
-      const wrist = wristLeft ?? wristRight;
-
-      const pred = person.predictor.push({
-        t: now,
-        hipY: hipL && hipR ? (hipL.y + hipR.y) / 2 : null,
-        kneeAngle,
-        wristY: wrist ? wrist.y : null,
-        area: pose.bbox.w * pose.bbox.h,
-        speed,
-        activity: person.activity,
-      });
-      if (pred) {
-        person.prediction = { label: pred.predicted_activity, confidence: pred.confidence, at: now };
-        if (now - person.lastPredictionLogAt > PREDICTION_LOG_GAP_MS &&
-            person.lastLoggedPrediction !== pred.predicted_activity) {
-          person.lastPredictionLogAt = now;
-          person.lastLoggedPrediction = pred.predicted_activity;
-          this.pendingPredictions.push({
-            track_id: id,
-            employee_id: person.identity?.employee?.id ?? null,
-            predicted_activity: pred.predicted_activity,
-            confidence_score: Number(pred.confidence.toFixed(3)),
-          });
-        }
-      } else if (person.prediction && now - person.prediction.at > 4000) {
-        person.prediction = null;
-      }
-
-      // gesture from any hand inside this person's box
-      const ownHands = hands.filter((h) => {
-        const c = bboxCenter(h.bbox);
-        return (
-          c.x >= pose.bbox.x - 0.04 &&
-          c.x <= pose.bbox.x + pose.bbox.w + 0.04 &&
-          c.y >= pose.bbox.y - 0.06 &&
-          c.y <= pose.bbox.y + pose.bbox.h + 0.06
-        );
-      });
-      person.hands = ownHands;
-      if (ownHands.length) {
-        const g = person.gestureTracker.push(ownHands[0].landmarks, now);
-        person.gesture = g.gesture;
-        person.gestureConfidence = g.confidence;
-      } else {
-        person.gestureTracker.reset();
-        person.gesture = 'None';
-        person.gestureConfidence = 0;
-      }
+      person.bbox = face.box;
+      person.faceBox = face.box;
+      person.headAnchor = bboxCenter(face.box);
+      person._face = face;
+      person.lastSeenAt = now;
     });
 
-    // remove people that vanished
+    // Drop tracks that have genuinely left the frame. This only removes a
+    // track from the screen — it never writes to the attendance record.
     for (const id of [...this.people.keys()]) {
       const person = this.people.get(id);
-      if (seen.has(id)) {
-        person.lastSeenAt = now;
-        continue;
-      }
+      if (seen.has(id)) continue;
       const track = this.tracker.get(id);
       if (!track || track.lost || now - (person.lastSeenAt ?? 0) > 1200) {
         this.people.delete(id);
       }
     }
 
-    // --- associate faces and verify identity -----------------------------
-    this.assignFaces(faces);
+    // --- identity ---------------------------------------------------------
     await this.verifyIdentities(now);
-
-    // --- activity logging ------------------------------------------------
-    this.queueActivities(now);
-    if (now - this.lastFlush > ACTIVITY_FLUSH_MS) {
-      this.lastFlush = now;
-      await this.flushEvents();
-    }
 
     const nowTs = performance.now();
     this.fpsWindow.push(nowTs);
@@ -473,41 +331,16 @@ export class VisionEngine {
     this.onStatus({ camera: 'active', ai: this.aiState, fps: this.fps });
   }
 
-  assignFaces(faces) {
-    for (const person of this.people.values()) person.faceBox = null;
-    if (!faces.length) return;
-
-    const used = new Set();
-    for (const face of faces) {
-      const c = bboxCenter(face.box);
-      let best = null;
-      let bestDist = Infinity;
-      for (const person of this.people.values()) {
-        if (used.has(person.id)) continue;
-        const b = person.bbox;
-        const inside =
-          c.x >= b.x - 0.05 && c.x <= b.x + b.w + 0.05 && c.y >= b.y - 0.08 && c.y <= b.y + b.h * 0.75;
-        const d = person.headAnchor ? dist2d(c, person.headAnchor) : Infinity;
-        if (inside && d < bestDist) {
-          bestDist = d;
-          best = person;
-        }
-      }
-      if (best) {
-        used.add(best.id);
-        best.faceBox = face.box;
-        best._face = face;
-      }
-    }
-  }
-
   async verifyIdentities(now) {
     const due = [];
     for (const person of this.people.values()) {
       const face = person._face;
       if (!face) continue;
       const identityFresh = person.identity.at && now - person.identity.at < IDENTITY_TTL_MS;
-      if (identityFresh && person.identity.status === 'verified') continue;
+      // A verified identity is normally cached, but the attendance decision for
+      // this track may still be pending (confirmation window, cooldown, or an
+      // exit camera with no open session) — keep asking until it is settled.
+      if (identityFresh && person.identity.status === 'verified' && person.attendanceResolved) continue;
       if (now - person.lastVerifyAt < VERIFY_INTERVAL_MS) continue;
       person.lastVerifyAt = now;
       due.push({ person, face });
@@ -536,6 +369,28 @@ export class VisionEngine {
         } else {
           person.identity = { status: 'unknown', employee: null, score: r.score, at: now };
         }
+
+        const attendance = r.attendance;
+        if (attendance?.action === 'clock_in' || attendance?.action === 'clock_out') {
+          person.attendanceResolved = true;
+          person.lastAttendance = { ...attendance, at: Date.now() };
+          this.onAttendance({
+            action: attendance.action,
+            employee: r.employee,
+            attendance: attendance.attendance,
+            lateMinutes: attendance.lateMinutes ?? 0,
+            totalMinutes: attendance.totalMinutes ?? 0,
+            cameraRole: r.camera_role ?? null,
+            at: Date.now(),
+          });
+        } else if (attendance?.reason === 'confirming' || attendance?.reason === 'cooldown') {
+          // Not yet — keep this track in the verification loop.
+          person.attendanceResolved = false;
+        } else {
+          // `already_clocked_in`, `no_open_session`, `camera_not_assigned`,
+          // `employee_inactive`, or this camera has no attendance role at all.
+          person.attendanceResolved = true;
+        }
       }
       this.lastError = null;
     } catch (err) {
@@ -543,61 +398,12 @@ export class VisionEngine {
     }
   }
 
-  queueActivities(now) {
-    for (const person of this.people.values()) {
-      if (person.activity === 'Unknown') continue;
-      const changed = person.lastLoggedActivity !== person.activity;
-      const due = now - person.lastActivityLogAt > ACTIVITY_LOG_GAP_MS;
-      if (!changed && !due) continue;
-      person.lastActivityLogAt = now;
-      person.lastLoggedActivity = person.activity;
-      this.pendingActivities.push({
-        track_id: person.id,
-        employee_id: person.identity?.employee?.id ?? null,
-        activity_type: person.activity,
-        movement_type: person.movement,
-        gesture: person.gesture && person.gesture !== 'None' ? person.gesture : null,
-        recognition_status: person.identity?.status === 'verified' ? 'verified' : 'unknown',
-        confidence_score: Number((person.activityConfidence ?? 0).toFixed(3)),
-        duration_ms: person.activityStartedAt ? Math.max(0, Math.round(now - person.activityStartedAt)) : null,
-      });
-    }
-    if (this.pendingActivities.length > 60) this.pendingActivities.splice(0, this.pendingActivities.length - 60);
-  }
-
-  async flushEvents() {
-    if (this.pendingActivities.length) {
-      const batch = this.pendingActivities.splice(0, this.pendingActivities.length);
-      try {
-        await api.post('/events/activity', {
-          camera_id: this.cameraId,
-          session_id: this.sessionId,
-          events: batch,
-        });
-      } catch (err) {
-        this.lastError = `Activity logging failed: ${err.message}`;
-      }
-    }
-    if (this.pendingPredictions.length) {
-      const batch = this.pendingPredictions.splice(0, this.pendingPredictions.length);
-      try {
-        await api.post('/events/prediction', {
-          camera_id: this.cameraId,
-          session_id: this.sessionId,
-          events: batch,
-        });
-      } catch (err) {
-        this.lastError = `Prediction logging failed: ${err.message}`;
-      }
-    }
-  }
-
   /**
    * Identity shown on screen. An unrecognised person must stay pointed out as
-   * UNKNOWN PERSON / NOT VERIFIED instead of dropping back to "analysing…"
-   * once the identity TTL lapses, and anyone tracked for a few seconds with
-   * no match at all is reported the same way. `rejected` (no template above
-   * threshold) is normalised to `unknown` so every surface agrees.
+   * UNKNOWN PERSON instead of dropping back to "analysing…" once the identity
+   * TTL lapses, and anyone tracked for a few seconds with no match at all is
+   * reported the same way. `rejected` (no template above threshold) is
+   * normalised to `unknown` so every surface agrees.
    */
   displayIdentity(person, now) {
     const fresh = person.identity.at && now - person.identity.at < IDENTITY_TTL_MS;
@@ -628,18 +434,10 @@ export class VisionEngine {
       out.push({
         id: person.id,
         bbox: person.bbox,
-        landmarks: person.landmarks,
-        headAnchor: person.headAnchor,
-        hands: person.hands,
         faceBox: person.faceBox,
+        headAnchor: person.headAnchor,
         identity: this.displayIdentity(person, now),
-        activity: person.activity,
-        activityConfidence: person.activityConfidence,
-        movement: person.movement,
-        movementConfidence: person.movementConfidence,
-        gesture: person.gesture,
-        gestureConfidence: person.gestureConfidence,
-        prediction: person.prediction && performance.now() - person.prediction.at < 4000 ? person.prediction : null,
+        lastAttendance: person.lastAttendance,
       });
     }
     return out.sort((a, b) => a.id - b.id);
@@ -647,19 +445,7 @@ export class VisionEngine {
 
   async dispose() {
     this.stop();
-    await this.flushEvents();
     this.people.clear();
     this.tracker.reset();
   }
-}
-
-function estimateKneeAngle(hip, knee, ankle) {
-  if (!hip || !knee || !ankle) return null;
-  if ((ankle.visibility ?? 1) < 0.3) return null;
-  const v1 = { x: hip.x - knee.x, y: hip.y - knee.y };
-  const v2 = { x: ankle.x - knee.x, y: ankle.y - knee.y };
-  const dot = v1.x * v2.x + v1.y * v2.y;
-  const m = Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y);
-  if (!m) return null;
-  return (Math.acos(Math.max(-1, Math.min(1, dot / m))) * 180) / Math.PI;
 }

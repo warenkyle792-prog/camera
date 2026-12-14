@@ -571,6 +571,26 @@ export default function Cameras() {
                         <Badge tone={st.tone}>{st.text}</Badge>
                         <span className="truncate">{cam.location || cam.camera_kind}</span>
                       </div>
+                      <label className="mt-2 flex items-center gap-2 text-[11px] text-white/45">
+                        Attendance role
+                        <select
+                          className="rounded-lg border border-white/10 bg-ink-900 px-2 py-1 text-[11px] text-white/80 outline-none"
+                          value={cam.camera_role ?? 'general'}
+                          disabled={!canOperate || busyId === cam.id}
+                          onChange={(e) =>
+                            patchCamera(
+                              cam.id,
+                              { camera_role: e.target.value },
+                              `Camera set as ${e.target.value}.`
+                            )
+                          }
+                          title="Entrance clocks employees in, exit clocks them out."
+                        >
+                          <option value="entrance">Entrance (clock-in)</option>
+                          <option value="exit">Exit (clock-out)</option>
+                          <option value="general">General (no attendance)</option>
+                        </select>
+                      </label>
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       {canOperate && !isRenaming ? (

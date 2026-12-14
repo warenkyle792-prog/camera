@@ -13,6 +13,7 @@ const empty = {
   phone: '',
   alternative_id: '',
   consent_status: 'granted',
+  shift_id: '',
 };
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -40,9 +41,11 @@ export default function Registration() {
   const [error, setError] = useState(null);
   const [created, setCreated] = useState(null);
   const [departments, setDepartments] = useState([]);
+  const [shifts, setShifts] = useState([]);
 
   useEffect(() => {
     api.get('/employees/facets').then((f) => setDepartments(f.departments ?? [])).catch(() => {});
+    api.get('/shifts').then((r) => setShifts(r.shifts ?? [])).catch(() => {});
   }, []);
 
   const set = (key) => (e) => setForm((f) => ({ ...f, [key]: e.target.value }));
@@ -64,7 +67,7 @@ export default function Registration() {
 
     setBusy(true);
     try {
-      const payload = { ...form };
+      const payload = { ...form, shift_id: form.shift_id || null };
       if (!payload.email) delete payload.email;
       if (!payload.phone) delete payload.phone;
       const res = await api.post('/employees', payload);
@@ -160,7 +163,17 @@ export default function Registration() {
                 <Field label="Job title">
                   <input className="field" value={form.job_title} onChange={set('job_title')} placeholder="Operations Lead" />
                 </Field>
-                <Field label="Employee number">
+                <Field label="Assigned shift" hint="Lateness, early departure and overtime are calculated against this shift.">
+            <select className="field" value={form.shift_id} onChange={set('shift_id')}>
+              <option value="">Assign later</option>
+              {shifts.map((sh) => (
+                <option key={sh.id} value={sh.id}>
+                  {sh.shift_name} · {String(sh.start_time).slice(0, 5)}–{String(sh.end_time).slice(0, 5)}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Employee number">
                   <input className="field" value="Assigned automatically" disabled />
                 </Field>
               </div>

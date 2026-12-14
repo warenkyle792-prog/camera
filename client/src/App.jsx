@@ -10,10 +10,10 @@ import Employees from './pages/Employees.jsx';
 import Registration from './pages/Registration.jsx';
 import Pair from './pages/Pair.jsx';
 import FaceEnrolment from './pages/FaceEnrolment.jsx';
-import ActivityMonitoring from './pages/ActivityMonitoring.jsx';
-import MovementPredictions from './pages/MovementPredictions.jsx';
 import RecognitionHistory from './pages/RecognitionHistory.jsx';
 import Cameras from './pages/Cameras.jsx';
+import Shifts from './pages/Shifts.jsx';
+import Attendance from './pages/Attendance.jsx';
 import Reports from './pages/Reports.jsx';
 import SettingsPage from './pages/Settings.jsx';
 
@@ -51,9 +51,9 @@ export default function App() {
       <Route path="/employees" element={<Protected><Employees /></Protected>} />
       <Route path="/register" element={<Protected><Registration /></Protected>} />
       <Route path="/enrolment" element={<Protected><FaceEnrolment /></Protected>} />
-      <Route path="/activity" element={<Protected><ActivityMonitoring /></Protected>} />
-      <Route path="/predictions" element={<Protected><MovementPredictions /></Protected>} />
       <Route path="/history" element={<Protected><RecognitionHistory /></Protected>} />
+      <Route path="/shifts" element={<Protected><Shifts /></Protected>} />
+      <Route path="/attendance" element={<Protected><Attendance /></Protected>} />
       <Route path="/cameras" element={<Protected><Cameras /></Protected>} />
       <Route path="/reports" element={<Protected><Reports /></Protected>} />
       <Route path="/settings" element={<Protected><SettingsPage /></Protected>} />

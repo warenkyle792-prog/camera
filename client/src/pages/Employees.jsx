@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Search, Pencil, Trash2, UserPlus, Fingerprint, ChevronLeft, ChevronRight, Image as ImageIcon } from 'lucide-react';
+import { Search, Pencil, Trash2, UserPlus, Fingerprint, ChevronLeft, ChevronRight, Image as ImageIcon, ClipboardCheck } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.jsx';
 import { PageHeader, Card, Badge, Loading, EmptyState, Field, Modal, Notice, Spinner } from '../components/ui.jsx';
@@ -15,6 +15,7 @@ const emptyForm = {
   consent_status: 'not_requested',
   alternative_id: '',
   status: 'active',
+  shift_id: '',
 };
 
 export default function Employees() {
@@ -35,6 +36,7 @@ export default function Employees() {
   const [notice, setNotice] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [photoFor, setPhotoFor] = useState(null);
+  const [shifts, setShifts] = useState([]);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -60,6 +62,7 @@ export default function Employees() {
 
   useEffect(() => {
     api.get('/employees/facets').then(setFacets).catch(() => {});
+    api.get('/shifts').then((r) => setShifts(r.shifts ?? [])).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -77,6 +80,7 @@ export default function Employees() {
       consent_status: row.consent_status,
       alternative_id: row.alternative_id ?? '',
       status: row.status,
+      shift_id: row.shift_id ?? '',
     });
     setNotice(null);
   }
@@ -86,7 +90,7 @@ export default function Employees() {
     setBusy(true);
     setNotice(null);
     try {
-      const payload = { ...form };
+      const payload = { ...form, shift_id: form.shift_id || null };
       if (editing) {
         await api.patch(`/employees/${editing.id}`, payload);
         setNotice({ tone: 'success', text: 'Employee updated.' });
@@ -207,6 +211,7 @@ export default function Employees() {
                   <th className="th">Employee</th>
                   <th className="th">Number</th>
                   <th className="th">Department</th>
+                  <th className="th">Shift</th>
                   <th className="th">Contact</th>
                   <th className="th">Consent</th>
                   <th className="th">Enrolment</th>
@@ -248,6 +253,13 @@ export default function Employees() {
                     <td className="td font-mono text-xs text-electric-300">{r.employee_number}</td>
                     <td className="td text-white/65">{r.department}</td>
                     <td className="td">
+                      {r.shifts ? (
+                        <div className="text-xs text-white/75">{r.shifts.shift_name}</div>
+                      ) : (
+                        <span className="text-xs text-white/30">No shift</span>
+                      )}
+                    </td>
+                    <td className="td">
                       <div className="text-xs text-white/65">{r.email || '—'}</div>
                       <div className="text-xs text-white/35">{r.phone || ''}</div>
                     </td>
@@ -273,6 +285,13 @@ export default function Employees() {
                             <ImageIcon className="h-4 w-4" />
                           </button>
                         )}
+                        <Link
+                          to={`/attendance?employee=${r.id}`}
+                          className="rounded-lg p-2 text-white/45 transition hover:bg-white/10 hover:text-white"
+                          title="Attendance history"
+                        >
+                          <ClipboardCheck className="h-4 w-4" />
+                        </Link>
                         <button className="rounded-lg p-2 text-white/45 transition hover:bg-white/10 hover:text-white" onClick={() => openEdit(r)} title="Edit">
                           <Pencil className="h-4 w-4" />
                         </button>
@@ -340,6 +359,20 @@ export default function Employees() {
           </Field>
           <Field label="Job title">
             <input className="field" value={form.job_title} onChange={(e) => setForm({ ...form, job_title: e.target.value })} />
+          </Field>
+          <Field label="Assigned shift" hint="Drives lateness, early departure and overtime calculations.">
+            <select
+              className="field"
+              value={form.shift_id}
+              onChange={(e) => setForm({ ...form, shift_id: e.target.value })}
+            >
+              <option value="">No shift assigned</option>
+              {shifts.map((sh) => (
+                <option key={sh.id} value={sh.id}>
+                  {sh.shift_name} · {String(sh.start_time).slice(0, 5)}–{String(sh.end_time).slice(0, 5)}
+                </option>
+              ))}
+            </select>
           </Field>
           <Field label="Email">
             <input className="field" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />

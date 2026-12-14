@@ -10,7 +10,7 @@ const router = Router();
 router.use(requireAuth);
 
 const EMPLOYEE_COLUMNS =
-  'id,employee_number,full_name,department,job_title,email,phone,profile_image,facial_enrolment_status,status,consent_status,consent_granted_at,consent_withdrawn_at,alternative_id,created_at,updated_at';
+  'id,employee_number,full_name,department,job_title,email,phone,profile_image,shift_id,facial_enrolment_status,status,consent_status,consent_granted_at,consent_withdrawn_at,alternative_id,created_at,updated_at';
 
 const createSchema = z.object({
   full_name: z.string().trim().min(2).max(120),
@@ -26,6 +26,7 @@ const createSchema = z.object({
     .or(z.literal('')),
   consent_status: z.enum(['not_requested', 'granted', 'denied']).default('not_requested'),
   alternative_id: z.string().trim().max(60).optional().nullable(),
+  shift_id: z.string().uuid().optional().nullable(),
 });
 
 const patchSchema = z.object({
@@ -42,6 +43,7 @@ const patchSchema = z.object({
     .or(z.literal('')),
   status: z.enum(['active', 'deactivated']).optional(),
   alternative_id: z.string().trim().max(60).optional().nullable(),
+  shift_id: z.string().uuid().optional().nullable(),
 });
 
 function normalise(row) {
@@ -56,7 +58,9 @@ router.get('/', async (req, res, next) => {
     const pageSize = Math.min(100, Math.max(1, Number(req.query.page_size) || 25));
     const from = (page - 1) * pageSize;
 
-    let query = supabase.from('employees').select(EMPLOYEE_COLUMNS, { count: 'exact' });
+    let query = supabase
+      .from('employees')
+      .select(`${EMPLOYEE_COLUMNS}, shifts(id,shift_name,start_time,end_time)`, { count: 'exact' });
     const q = String(req.query.q || '').trim();
     if (q) {
       const escaped = q.replace(/[%_,()]/g, ' ');
@@ -116,7 +120,9 @@ router.get('/facets', async (req, res, next) => {
 router.get('/:id', async (req, res, next) => {
   try {
     const rows = await must(
-      supabase.from('employees').select(`${EMPLOYEE_COLUMNS}, face_templates(id,model_version,quality_score,sample_count,created_at)`)
+      supabase
+        .from('employees')
+        .select(`${EMPLOYEE_COLUMNS}, shifts(id,shift_name,start_time,end_time), face_templates(id,model_version,quality_score,sample_count,created_at)`)
         .eq('id', req.params.id).limit(1)
     );
     if (!rows[0]) throw notFound('Employee not found.');

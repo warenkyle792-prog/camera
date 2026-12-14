@@ -12,9 +12,16 @@ const MATCH_IOU = 0.18;
 const MATCH_CENTER = 0.35; // normalised units, scaled by frame diagonal
 
 export class MultiPersonTracker {
-  constructor({ maxAge = 30, maxTracks = 16 } = {}) {
+  /**
+   * @param {{maxAge?:number, maxTracks?:number, matchCenter?:number}} [opts]
+   *   `matchCenter` is the centre-distance gate in normalised units. Face
+   *   boxes are small, so callers tracking faces pass a much smaller gate
+   *   than the whole-body default of 0.35.
+   */
+  constructor({ maxAge = 30, maxTracks = 16, matchCenter = MATCH_CENTER } = {}) {
     this.maxAge = maxAge;
     this.maxTracks = maxTracks;
+    this.matchCenter = matchCenter;
     this.tracks = new Map();
     this.nextId = 1;
   }
@@ -27,7 +34,7 @@ export class MultiPersonTracker {
   update(detections, frame) {
     const now = performance.now();
     const diag = Math.hypot(frame.width || 1, frame.height || 1);
-    const gate = (diag / Math.max(frame.width, frame.height)) * MATCH_CENTER;
+    const gate = (diag / Math.max(frame.width, frame.height)) * this.matchCenter;
 
     const active = [...this.tracks.values()].filter((t) => !t.lost);
     const unmatchedDetections = new Set(detections.map((_, i) => i));

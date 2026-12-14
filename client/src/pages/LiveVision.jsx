@@ -1,68 +1,297 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Video,
   VideoOff,
   ScanFace,
   Users,
-  Hand,
-  Footprints,
-  Sparkles,
-  Camera as CameraIcon,
-  AlertTriangle,
   Maximize2,
   Minimize2,
   Laptop,
   Smartphone,
+  AlertTriangle,
+  ClipboardCheck,
+  DoorOpen,
+  DoorClosed,
+  Settings2,
 } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { VisionEngine } from '../ai/engine.js';
 import { phoneLink } from '../lib/phoneLink.js';
 import { toggleFullscreen, useIsFullscreen } from '../lib/fullscreen.js';
-import { PageHeader, Card, Badge, Notice, Spinner, Bar } from '../components/ui.jsx';
+import { PageHeader, Card, Badge, Notice, Spinner } from '../components/ui.jsx';
 
-const MODEL_LABELS = { face: 'Face recognition', pose: 'Body pose', hands: 'Hand gestures' };
 const LAPTOP_DEVICE = 'rada.laptop';
 const PHONE_DEVICE = 'rada.phone';
-const PHONE_CAMERA_NAME = 'PHONE — MOBILE';
+const CAMERA_01_NAME = 'CAMERA 01 — MAIN ENTRANCE';
+const CAMERA_02_NAME = 'CAMERA 02 — MAIN EXIT';
 
-/** `rejected` (no template above threshold) and `unknown` are both NOT VERIFIED. */
+function hhmm12(ts) {
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, '0');
+  const h = d.getHours();
+  return `${p(h % 12 === 0 ? 12 : h % 12)}:${p(d.getMinutes())} ${h < 12 ? 'AM' : 'PM'}`;
+}
+
+function firstName(name = '') {
+  return String(name).split(/\s+/)[0] || 'there';
+}
+
 function notVerified(identity) {
   return identity?.status === 'unknown' || identity?.status === 'rejected';
 }
 
-export default function LiveVision() {
+/* -------------------------------------------------------------------------- */
+/* One live feed with its own engine, overlay, role and fullscreen             */
+/* -------------------------------------------------------------------------- */
+
+function FeedTile({ slot, title, camera, stream, deviceId, settings, onAttendance, onLog, running, onToggle }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const engineRef = useRef(null);
-  const feedRef = useRef(null); // individual feed fullscreen target
-  const dashRef = useRef(null); // whole-dashboard fullscreen target
+  const boxRef = useRef(null);
+  const fullscreen = useIsFullscreen(boxRef);
 
-  const [cameras, setCameras] = useState([]);
-  const [source, setSource] = useState('01'); // '01' laptop webcam · '02' paired phone
-  const [deviceId, setDeviceId] = useState(''); // real browser device id for Camera 01
-  const [devices, setDevices] = useState([]);
-  const [phone, setPhone] = useState(() => phoneLink.getState());
   const [status, setStatus] = useState({ camera: 'inactive', ai: 'idle', fps: 0 });
   const [people, setPeople] = useState([]);
-  const [models, setModels] = useState({ face: 'idle', pose: 'idle', hands: 'idle' });
-  const [engineError, setEngineError] = useState(null);
-  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState(null);
   const [fatal, setFatal] = useState(null);
-  const [settings, setSettings] = useState(null);
+  const [starting, setStarting] = useState(false);
+  const [savingRole, setSavingRole] = useState(false);
 
-  // Load camera registry + processing settings once.
+  const ensureEngine = useCallback(() => {
+    if (engineRef.current) return engineRef.current;
+    const engine = new VisionEngine({
+      video: videoRef.current,
+      canvas: canvasRef.current,
+      onStatus: (s) => setStatus((prev) => ({ ...prev, ...s })),
+      onPeople: (p, meta) => {
+        setPeople(p);
+        setError(meta?.error ?? null);
+      },
+      onAttendance: (ev) => {
+        onAttendance(ev, slot);
+        onLog(ev, slot);
+      },
+    });
+    engineRef.current = engine;
+    return engine;
+  }, [onAttendance, onLog, slot]);
+
+  const stop = useCallback(() => {
+    engineRef.current?.stopCamera();
+    setPeople([]);
+    setStatus({ camera: 'inactive', ai: 'idle', fps: 0 });
+    onToggle(false, slot);
+  }, [onToggle, slot]);
+
+  const start = useCallback(async () => {
+    setStarting(true);
+    setFatal(null);
+    try {
+      const engine = ensureEngine();
+      if (settings) {
+        engine.setSettings({
+          'processing.target_fps': settings['processing.target_fps'],
+          'processing.width': settings['processing.width'],
+          'processing.height': settings['processing.height'],
+        });
+      }
+      engine.setCameraId(camera?.id ?? null);
+      if (engine.modelProgress.face !== 'ready') await engine.prepare();
+      if (slot === '02') {
+        if (!stream) throw new Error('Camera 02 is not connected. Pair the phone on the Cameras page first.');
+        await engine.attachStream(stream);
+      } else {
+        await engine.startCamera(deviceId || undefined);
+      }
+      engine.start();
+      onToggle(true, slot);
+    } catch (err) {
+      setFatal(
+        err?.name === 'NotAllowedError'
+          ? 'Camera permission was denied. Allow camera access in your browser and try again.'
+          : (err?.message ?? String(err))
+      );
+      onToggle(false, slot);
+    } finally {
+      setStarting(false);
+    }
+  }, [camera, deviceId, ensureEngine, onToggle, settings, slot, stream]);
+
+  // React to the page-level start/stop and to the phone stream arriving.
+  const runningRef = useRef(running);
+  useEffect(() => {
+    const wasRunning = runningRef.current;
+    runningRef.current = running;
+    if (running && !wasRunning) {
+      start();
+    } else if (!running && wasRunning) {
+      stop();
+    }
+  }, [running, start, stop]);
+
+  // Cameras can finish loading after the feed has already started — keep the
+  // attribution (and therefore the attendance role) in step with the record.
+  useEffect(() => {
+    engineRef.current?.setCameraId(camera?.id ?? null);
+  }, [camera]);
+
+  useEffect(() => () => engineRef.current?.dispose?.(), []);
+
+  const active = status.camera === 'active';
+  const role = camera?.camera_role ?? 'general';
+  const RoleIcon = role === 'entrance' ? DoorOpen : role === 'exit' ? DoorClosed : Settings2;
+
+  async function changeRole(next) {
+    if (!camera || savingRole) return;
+    setSavingRole(true);
+    try {
+      await api.patch(`/cameras/${camera.id}`, { camera_role: next });
+      await api.get('/cameras');
+      onLog({ action: 'role', camera_role: next, at: Date.now() }, slot, camera.camera_name);
+      window.dispatchEvent(new CustomEvent('rada:cameras-changed'));
+    } catch (err) {
+      setFatal(err.message);
+    } finally {
+      setSavingRole(false);
+    }
+  }
+
+  return (
+    <Card className="relative overflow-hidden p-0" ref={boxRef}>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3">
+        <div className="flex items-center gap-2">
+          {slot === '01' ? (
+            <Laptop className="h-4 w-4 text-electric-300" />
+          ) : (
+            <Smartphone className="h-4 w-4 text-violet-300" />
+          )}
+          <div>
+            <div className="font-display text-sm font-semibold tracking-tight text-white">{title}</div>
+            <div className="text-[11px] text-white/40">{camera?.location ?? 'Not registered'}</div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <Badge tone={role === 'entrance' ? 'info' : role === 'exit' ? 'violet' : 'neutral'}>
+            <RoleIcon className="h-3 w-3" /> {role}
+          </Badge>
+          <Badge tone={active ? 'success' : 'neutral'}>
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${active ? 'animate-pulse-dot bg-emerald-400' : 'bg-white/40'}`}
+            />
+            {active ? 'LIVE' : 'OFF'}
+          </Badge>
+          <button
+            className="rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-white/60 transition hover:bg-white/10 hover:text-white"
+            title={fullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen this feed'}
+            onClick={() => toggleFullscreen(boxRef.current)}
+          >
+            {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+          </button>
+        </div>
+      </div>
+
+      <div className="relative aspect-video w-full bg-black">
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          autoPlay
+          className="absolute inset-0 h-full w-full object-cover"
+        />
+        <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
+
+        {!active && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-ink-950/85 px-6 text-center">
+            <ScanFace className="h-9 w-9 text-electric-500/70" strokeWidth={1.4} />
+            <p className="text-sm text-white/60">{fatal ?? `${title} is off`}</p>
+            <button className="btn-primary mt-1" onClick={start} disabled={starting}>
+              {starting ? <Spinner /> : <Video className="h-4 w-4" />}
+              {starting ? 'Starting…' : 'Start feed'}
+            </button>
+          </div>
+        )}
+
+        {active && status.fps > 0 ? (
+          <div className="absolute left-3 top-3 flex items-center gap-2 rounded-lg bg-black/60 px-2.5 py-1.5 font-mono text-[11px] text-white/70 backdrop-blur">
+            <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-red-500" /> REC
+            <span className="text-white/40">|</span> {status.fps} fps
+            <span className="text-white/40">|</span> {people.length} face{people.length === 1 ? '' : 's'}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3 border-t border-white/[0.07] px-4 py-3">
+        <label className="flex items-center gap-2 text-[11px] text-white/45">
+          Role
+          <select
+            className="rounded-lg border border-white/10 bg-ink-900 px-2 py-1.5 text-[11px] text-white/80 outline-none"
+            value={role}
+            disabled={!camera || savingRole}
+            onChange={(e) => changeRole(e.target.value)}
+            title="Entrance cameras clock employees in, exit cameras clock them out."
+          >
+            <option value="entrance">Entrance (clock-in)</option>
+            <option value="exit">Exit (clock-out)</option>
+            <option value="general">General (no attendance)</option>
+          </select>
+        </label>
+        <span className="text-[11px] text-white/35">
+          {camera ? camera.camera_name : 'unregistered — recognition will not be attributed'}
+        </span>
+        <div className="ml-auto flex items-center gap-2">
+          {active ? (
+            <button className="btn-danger !px-3 !py-1.5 !text-xs" onClick={stop}>
+              <VideoOff className="h-3.5 w-3.5" /> Stop
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {error ? (
+        <div className="border-t border-white/[0.07] px-4 py-2">
+          <Notice tone="warn">
+            <AlertTriangle className="mr-1 inline h-3.5 w-3.5" />
+            {error}
+          </Notice>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+
+export default function LiveCamera() {
+  const [cameras, setCameras] = useState([]);
+  const [settings, setSettings] = useState(null);
+  const [devices, setDevices] = useState([]);
+  const [deviceId, setDeviceId] = useState('');
+  const [phone, setPhone] = useState(() => phoneLink.getState());
+  const [running, setRunning] = useState({ '01': false, '02': false });
+  const [card, setCard] = useState(null);
+  const [log, setLog] = useState([]);
+  const [pageError, setPageError] = useState(null);
+  const cardTimer = useRef(null);
+
+  const loadCameras = useCallback(() => {
+    api
+      .get('/cameras')
+      .then((r) => setCameras(r.cameras ?? []))
+      .catch((err) => setPageError(err.message));
+  }, []);
+
   useEffect(() => {
     let alive = true;
     Promise.all([api.get('/cameras'), api.get('/settings')])
       .then(([c, s]) => {
         if (!alive) return;
-        let list = c.cameras ?? [];
         setSettings(s.settings ?? {});
-        // Recognition events must record which camera produced them, so both
-        // sources need a persistent record. Create only what is missing.
+        const list = c.cameras ?? [];
         const missing = [
-          { device_id: LAPTOP_DEVICE, camera_name: 'LAPTOP — WEBCAM', location: 'This device', camera_kind: 'webcam' },
-          { device_id: PHONE_DEVICE, camera_name: PHONE_CAMERA_NAME, location: 'Paired phone', camera_kind: 'virtual' },
+          { device_id: LAPTOP_DEVICE, camera_name: CAMERA_01_NAME, location: 'Main entrance · this device', camera_kind: 'webcam', camera_role: 'entrance' },
+          { device_id: PHONE_DEVICE, camera_name: CAMERA_02_NAME, location: 'Main exit · paired phone', camera_kind: 'virtual', camera_role: 'exit' },
         ].filter((m) => !list.some((x) => x.device_id === m.device_id));
         if (!missing.length) {
           setCameras(list);
@@ -73,9 +302,8 @@ export default function LiveVision() {
           .then((r) => alive && setCameras(r.cameras ?? list))
           .catch(() => alive && setCameras(list));
       })
-      .catch((err) => alive && setFatal(err.message));
+      .catch((err) => alive && setPageError(err.message));
 
-    // Real capture devices — labels only appear after permission is granted.
     const refreshDevices = () => {
       navigator.mediaDevices
         ?.enumerateDevices()
@@ -87,498 +315,243 @@ export default function LiveVision() {
 
     phoneLink.refresh();
     const unsub = phoneLink.subscribe(setPhone);
+    const onChanged = () => loadCameras();
+    window.addEventListener('rada:cameras-changed', onChanged);
+
     return () => {
       alive = false;
       navigator.mediaDevices?.removeEventListener?.('devicechange', refreshDevices);
       unsub();
+      window.removeEventListener('rada:cameras-changed', onChanged);
     };
-  }, []);
+  }, [loadCameras]);
 
-  const ensureEngine = useCallback(() => {
-    if (engineRef.current) return engineRef.current;
-    const engine = new VisionEngine({
-      video: videoRef.current,
-      canvas: canvasRef.current,
-      onStatus: (s) => setStatus((prev) => ({ ...prev, ...s })),
-      onPeople: (p, meta) => {
-        setPeople(p);
-        if (meta?.error) setEngineError(meta.error);
-        else if (engineError) setEngineError(null);
-      },
-    });
-    engineRef.current = engine;
-    return engine;
-  }, [engineError]);
-
-  // The database id of whichever camera record owns the current source, so
-  // recognition events always record which camera produced them.
-  const dbIdFor = useCallback(
-    (src) => cameras.find((c) => c.device_id === (src === '01' ? LAPTOP_DEVICE : PHONE_DEVICE))?.id ?? null,
+  const cameraFor = useCallback(
+    (slot) => cameras.find((c) => c.device_id === (slot === '01' ? LAPTOP_DEVICE : PHONE_DEVICE)) ?? null,
     [cameras]
   );
 
-  const startWith = useCallback(
-    async (src) => {
-      setStarting(true);
-      setFatal(null);
-      try {
-        const engine = ensureEngine();
-        if (settings) {
-          engine.setSettings({
-            'processing.target_fps': settings['processing.target_fps'],
-            'processing.width': settings['processing.width'],
-            'processing.height': settings['processing.height'],
-          });
-        }
-        engine.setCameraId(dbIdFor(src));
-        if (engine.modelProgress.face !== 'ready') {
-          await engine.prepare(setModels);
-        }
-        if (src === '02') {
-          const st = phoneLink.getState();
-          if (st.status !== 'connected' || !st.stream) {
-            throw new Error('Camera 02 is not connected. Pair the phone on the Cameras page, then start it there.');
-          }
-          await engine.attachStream(st.stream);
-        } else {
-          await engine.startCamera(deviceId || undefined);
-          navigator.mediaDevices
-            ?.enumerateDevices()
-            .then((list) => setDevices(list.filter((d) => d.kind === 'videoinput')))
-            .catch(() => {});
-        }
-        engine.start();
-      } catch (err) {
-        setFatal(
-          err?.name === 'NotAllowedError'
-            ? 'Camera permission was denied. Allow camera access in your browser and try again.'
-            : err?.message ?? String(err)
-        );
-      } finally {
-        setStarting(false);
-      }
-    },
-    [deviceId, dbIdFor, ensureEngine, settings]
-  );
-
-  const start = useCallback(() => startWith(source), [startWith, source]);
-
-  /** Swap between Camera 01 and Camera 02 without reloading the models. */
-  const switchSource = useCallback(
-    async (next) => {
-      if (next === source) return;
-      setSource(next);
-      setFatal(null);
-      setEngineError(null);
-      // Releases only locally-owned tracks; the phone's stream is untouched.
-      engineRef.current?.stopCamera();
-      setPeople([]);
-      setStatus({ camera: 'inactive', ai: 'idle', fps: 0 });
-      await startWith(next);
-    },
-    [source, startWith]
-  );
-
-  const stop = useCallback(() => {
-    engineRef.current?.stop();
-    setPeople([]);
-    setStatus({ camera: 'inactive', ai: 'idle', fps: 0 });
+  const handleAttendance = useCallback((ev, slot) => {
+    if (ev.action !== 'clock_in' && ev.action !== 'clock_out') return;
+    setCard({ ...ev, slot });
+    if (cardTimer.current) clearTimeout(cardTimer.current);
+    cardTimer.current = setTimeout(() => setCard(null), 9000);
   }, []);
 
-  useEffect(() => {
-    return () => {
-      engineRef.current?.dispose?.();
-      engineRef.current = null;
-    };
+  const handleLog = useCallback((ev, slot, cameraName) => {
+    setLog((prev) => [{ ...ev, slot, cameraName, id: `${Date.now()}-${Math.random()}` }, ...prev].slice(0, 20));
   }, []);
 
-  const active = status.camera === 'active';
-  const primary = people[0] ?? null;
-  const feedFullscreen = useIsFullscreen(feedRef);
-  const dashFullscreen = useIsFullscreen(dashRef);
+  useEffect(() => () => cardTimer.current && clearTimeout(cardTimer.current), []);
+
+  const setRunningFor = useCallback((value, slot) => {
+    setRunning((prev) => ({ ...prev, [slot]: value }));
+  }, []);
+
+  const anyRunning = running['01'] || running['02'];
   const phoneReady = phone.status === 'connected' && Boolean(phone.stream);
-  // The panel follows the first tracked person, but a gesture from anyone in
-  // frame should still be visible — otherwise waves from person 02+ read as
-  // "nothing" on screen.
-  const gesturer = people.find((p) => p.gesture && p.gesture !== 'None') ?? primary;
+  const unknownInFrame = [running['01'], running['02']].some(Boolean);
+
+  function startAll() {
+    setRunning({ '01': true, '02': Boolean(phoneReady) });
+  }
+  function stopAll() {
+    setRunning({ '01': false, '02': false });
+  }
 
   return (
-    <div className="animate-fade-up" ref={dashRef}>
+    <div className="animate-fade-up">
       <PageHeader
-        title="Live Vision"
-        subtitle="Real-time facial recognition, skeleton tracking, gesture and movement analysis."
+        title="Live Camera"
+        subtitle="CAMERA 01 watches the main entrance and records clock-ins. CAMERA 02 watches the main exit and records clock-outs."
         actions={
           <>
-            <Badge tone={active ? 'success' : 'neutral'}>
-              <span className={`h-1.5 w-1.5 rounded-full ${active ? 'animate-pulse-dot bg-emerald-400' : 'bg-white/40'}`} />
-              {active ? 'CAMERA ACTIVE' : 'CAMERA INACTIVE'}
+            <Badge tone={anyRunning ? 'success' : 'neutral'}>
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${anyRunning ? 'animate-pulse-dot bg-emerald-400' : 'bg-white/40'}`}
+              />
+              {anyRunning ? 'RECOGNISING' : 'IDLE'}
             </Badge>
-            <Badge tone={source === '02' ? 'violet' : 'info'}>
-              {source === '02' ? 'CAMERA 02 — MOBILE' : 'CAMERA 01 — LAPTOP'}
-            </Badge>
-            {active ? (
-              <button className="btn-danger" onClick={stop}>
-                <VideoOff className="h-4 w-4" /> Stop
+            {anyRunning ? (
+              <button className="btn-danger" onClick={stopAll}>
+                <VideoOff className="h-4 w-4" /> Stop all
               </button>
             ) : (
-              <button className="btn-primary" onClick={start} disabled={starting}>
-                {starting ? <Spinner /> : <Video className="h-4 w-4" />} {starting ? 'Starting…' : 'Start camera'}
+              <button className="btn-primary" onClick={startAll}>
+                <Video className="h-4 w-4" /> Start cameras
               </button>
             )}
-            <button
-              className="btn-ghost"
-              title={dashFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen dashboard'}
-              onClick={() => toggleFullscreen(dashRef.current)}
-            >
-              {dashFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-              {dashFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-            </button>
+            <Link to="/cameras" className="btn-ghost">
+              <Settings2 className="h-4 w-4" /> Pair phone
+            </Link>
           </>
         }
       />
 
-      {fatal ? <Notice tone="danger">{fatal}</Notice> : null}
-      {engineError ? <div className="mt-3"><Notice tone="warn">{engineError}</Notice></div> : null}
+      {pageError ? <div className="mb-4"><Notice tone="danger">{pageError}</Notice></div> : null}
 
-      <div className="mt-4 grid gap-4 xl:grid-cols-[1fr_340px]">
-        <div className="space-y-4">
-          <Card className="relative overflow-hidden p-0" ref={feedRef}>
-            <div className="relative aspect-video w-full bg-black">
-              <button
-                type="button"
-                className="absolute right-3 top-3 z-10 rounded-lg border border-white/10 bg-black/55 p-2 text-white/75 backdrop-blur hover:bg-black/75 hover:text-white"
-                title={feedFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen this feed'}
-                onClick={() => toggleFullscreen(feedRef.current)}
-              >
-                {feedFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
-              </button>
-              {/* Not mirrored: overlay geometry is drawn in the same
-                  un-flipped coordinate space as the video, so labels stay
-                  readable and stay pinned to the right person. */}
-              <video ref={videoRef} playsInline muted className="absolute inset-0 h-full w-full object-cover" />
-              <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
-              {!active && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-ink-950/85 text-center">
-                  <ScanFace className="h-10 w-10 text-electric-500/70" strokeWidth={1.4} />
-                  <p className="text-sm text-white/60">
-                    {source === '02' ? 'Camera 02 is off' : 'Camera 01 is off'}
-                  </p>
-                  <p className="max-w-sm px-6 text-xs text-white/35">
-                    {source === '02'
-                      ? phoneReady
-                        ? 'The paired phone is connected. Start the feed to begin recognising people from Camera 02.'
-                        : 'Pair a phone on the Cameras page to use Camera 02 as a recognition source.'
-                      : 'Start the laptop webcam to begin detecting people, recognising enrolled employees and classifying their posture and movement.'}
-                  </p>
-                  <button
-                    className="btn-primary mt-1"
-                    onClick={start}
-                    disabled={starting || (source === '02' && !phoneReady)}
-                  >
-                    {starting ? <Spinner /> : <Video className="h-4 w-4" />}{' '}
-                    {source === '02' ? 'Activate Camera 02' : 'Activate webcam'}
-                  </button>
-                </div>
-              )}
-              {active && status.fps > 0 && (
-                <div className="absolute left-3 top-3 flex items-center gap-2 rounded-lg bg-black/60 px-2.5 py-1.5 font-mono text-[11px] text-white/70 backdrop-blur">
-                  <span className="h-1.5 w-1.5 animate-pulse-dot rounded-full bg-red-500" /> REC
-                  <span className="text-white/40">|</span> {status.fps} fps
-                  <span className="text-white/40">|</span> {people.length} person{people.length === 1 ? '' : 's'}
-                </div>
-              )}
+      {/* ---------- attendance confirmation ---------- */}
+      {card ? (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-6">
+          <div className="glass-strong w-full max-w-md rounded-2xl border border-white/10 p-6 text-center shadow-2xl">
+            <div
+              className={`text-[11px] font-semibold tracking-[0.2em] ${
+                card.action === 'clock_in' ? 'text-emerald-300' : 'text-electric-300'
+              }`}
+            >
+              {card.action === 'clock_in' ? 'CLOCK-IN SUCCESSFUL' : 'CLOCK-OUT SUCCESSFUL'}
             </div>
-          </Card>
-
-          <div className="grid gap-4 md:grid-cols-2">
-            <Card>
-              <div className="mb-3 flex items-center justify-between">
-                <h2 className="font-display text-sm font-semibold text-white">Model status</h2>
-                <Badge tone={Object.values(models).every((m) => m === 'ready') ? 'success' : 'info'}>
-                  {Object.values(models).every((m) => m === 'ready') ? 'all loaded' : 'loading'}
-                </Badge>
+            <div className="mt-2 font-display text-2xl font-semibold text-white">
+              {card.action === 'clock_in'
+                ? `WELCOME BACK, ${firstName(card.employee?.full_name).toUpperCase()}`
+                : `GOODBYE, ${firstName(card.employee?.full_name).toUpperCase()}`}
+            </div>
+            <div className="mt-4 flex items-center justify-center gap-3">
+              {card.employee?.profile_image ? (
+                <img
+                  src={`/api/employees/${card.employee.id}/photo?t=${Date.now()}`}
+                  alt=""
+                  className="h-14 w-14 rounded-full object-cover ring-2 ring-white/20"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                />
+              ) : null}
+              <div className="text-left">
+                <div className="text-sm font-medium text-white">{card.employee?.full_name}</div>
+                <div className="font-mono text-xs text-white/50">{card.employee?.employee_number}</div>
               </div>
-              <div className="space-y-3">
-                {Object.entries(MODEL_LABELS).map(([key, label]) => (
-                  <div key={key}>
-                    <div className="mb-1 flex items-center justify-between text-xs">
-                      <span className="text-white/65">{label}</span>
-                      <ModelBadge state={models[key]} />
-                    </div>
-                    <Bar
-                      value={models[key] === 'ready' ? 1 : models[key] === 'loading' ? 0.55 : models[key] === 'error' ? 1 : 0}
-                      tone={models[key] === 'ready' ? 'success' : models[key] === 'error' ? 'danger' : 'info'}
-                    />
-                  </div>
-                ))}
+            </div>
+            <div className="mt-4 border-t border-white/10 pt-4">
+              <div className="text-[10px] font-semibold tracking-[0.2em] text-white/50">ATTENDANCE RECORDED</div>
+              <div className="mt-1 font-display text-xl font-semibold tabular-nums text-white">
+                Time: {hhmm12(card.at)}
               </div>
-            </Card>
-
-            <Card>
-              <div className="mb-3 flex items-center justify-between">
-                <h2 className="font-display text-sm font-semibold text-white">Tracked people</h2>
-                <Badge tone="info">
-                  <Users className="h-3 w-3" /> {people.length}
-                </Badge>
+              <div className="mt-1 text-xs text-white/45">
+                {card.action === 'clock_in'
+                  ? card.lateMinutes > 0
+                    ? `${card.lateMinutes} min late`
+                    : 'On time'
+                  : `Worked ${Math.floor((card.totalMinutes ?? 0) / 60)}h ${(card.totalMinutes ?? 0) % 60}m`}
+                {' · '}
+                {card.slot === '01' ? 'Camera 01 — Main entrance' : 'Camera 02 — Main exit'}
               </div>
-              {people.length === 0 ? (
-                <p className="py-6 text-center text-xs text-white/35">
-                  {active ? 'No one in frame.' : 'Camera inactive.'}
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {people.map((p) => (
-                    <div key={p.id} className="flex items-center justify-between rounded-lg border border-white/[0.07] bg-white/[0.03] px-3 py-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-medium text-white">
-                          {p.identity.status === 'verified' && p.identity.employee
-                            ? p.identity.employee.full_name
-                            : notVerified(p.identity)
-                              ? 'Unknown person'
-                              : `Person ${String(p.id).padStart(2, '0')}`}
-                        </div>
-                        <div className="text-[11px] text-white/45">
-                          {p.activity} · {p.movement}
-                        </div>
-                      </div>
-                      <Badge tone={p.identity.status === 'verified' ? 'success' : notVerified(p.identity) ? 'warn' : 'neutral'}>
-                        {p.identity.status === 'verified' ? `ID ${(p.identity.score ?? 0).toFixed(2)}` : p.identity.status}
-                      </Badge>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </Card>
+            </div>
           </div>
         </div>
+      ) : null}
 
-        {/* ---------------- intelligence panel ---------------- */}
-        <div className="space-y-3">
-          <Card>
-            <div className="mb-3 flex items-center gap-2">
-              <CameraIcon className="h-3.5 w-3.5 text-electric-400" />
-              <span className="label">Camera source</span>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                className={`btn ${source === '01' ? 'btn-primary' : 'btn-ghost'}`}
-                onClick={() => switchSource('01')}
-                disabled={starting}
-              >
-                <Laptop className="h-4 w-4" /> Camera 01
-              </button>
-              <button
-                className={`btn ${source === '02' ? 'btn-primary' : 'btn-ghost'}`}
-                onClick={() => switchSource('02')}
-                disabled={starting}
-                title={phoneReady ? 'Switch to the paired phone' : 'No phone is connected yet'}
-              >
-                <Smartphone className="h-4 w-4" /> Camera 02
-              </button>
-            </div>
+      <div className="mt-4 grid gap-4 2xl:grid-cols-2">
+        <FeedTile
+          slot="01"
+          title={CAMERA_01_NAME}
+          camera={cameraFor('01')}
+          stream={null}
+          deviceId={deviceId}
+          settings={settings}
+          running={running['01']}
+          onToggle={setRunningFor}
+          onAttendance={handleAttendance}
+          onLog={handleLog}
+        />
+        <FeedTile
+          slot="02"
+          title={CAMERA_02_NAME}
+          camera={cameraFor('02')}
+          stream={phone.stream ?? null}
+          deviceId=""
+          settings={settings}
+          running={running['02']}
+          onToggle={setRunningFor}
+          onAttendance={handleAttendance}
+          onLog={handleLog}
+        />
+      </div>
 
-            {source === '01' ? (
-              <>
-                <label className="mt-3 block text-[11px] text-white/40" htmlFor="lv-device">
-                  Capture device
-                </label>
-                <select
-                  id="lv-device"
-                  className="field"
-                  value={deviceId}
-                  onChange={(e) => setDeviceId(e.target.value)}
-                  disabled={active}
-                >
-                  <option value="">Default camera</option>
-                  {devices.map((d, i) => (
-                    <option key={d.deviceId || i} value={d.deviceId}>
-                      {d.label || `Camera ${i + 1}`}
-                    </option>
-                  ))}
-                </select>
-              </>
-            ) : (
-              <div className="mt-3 rounded-lg border border-white/[0.07] bg-white/[0.03] px-3 py-2 text-xs text-white/50">
-                {phoneReady
-                  ? `Streaming from ${phone.session?.camera?.camera_name || 'PHONE — MOBILE'} · ${phone.session?.phone_resolution || 'live'}`
-                  : 'No phone connected — pair one on the Cameras page.'}
-              </div>
-            )}
-
-            <div className="mt-3 flex items-center justify-between text-xs">
-              <span className="text-white/45">Source ID</span>
-              <span className="font-mono text-white/70">{dbIdFor(source) ? dbIdFor(source).slice(0, 8) : 'unregistered'}</span>
+      <div className="mt-4 grid gap-4 xl:grid-cols-[1fr_360px]">
+        <Card>
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Users className="h-3.5 w-3.5 text-electric-400" />
+              <span className="label">Capture device — Camera 01</span>
             </div>
-            <div className="mt-3 flex items-center justify-between text-xs">
-              <span className="text-white/45">Processing</span>
-              <span className="font-mono text-white/70">
-                {settings?.['processing.width'] ?? 640}×{settings?.['processing.height'] ?? 480} ·{' '}
-                {settings?.['processing.target_fps'] ?? 12} fps
+            <Badge tone="info">{settings ? `${settings['processing.target_fps'] ?? 12} fps` : '—'}</Badge>
+          </div>
+          <select
+            className="field"
+            value={deviceId}
+            onChange={(e) => setDeviceId(e.target.value)}
+            disabled={running['01']}
+          >
+            <option value="">Default camera</option>
+            {devices.map((d, i) => (
+              <option key={d.deviceId || i} value={d.deviceId}>
+                {d.label || `Camera ${i + 1}`}
+              </option>
+            ))}
+          </select>
+          <p className="mt-3 text-[11px] leading-relaxed text-white/40">
+            Camera 02 streams from the paired phone over WebRTC on the same network.{' '}
+            {phoneReady ? (
+              <span className="text-emerald-300">
+                Connected — {phone.session?.camera?.camera_name || 'PHONE — MOBILE'}.
               </span>
+            ) : (
+              <span>Not connected yet.</span>
+            )}{' '}
+            <Link to="/cameras" className="text-electric-300 hover:text-electric-200">
+              Open Cameras →
+            </Link>
+          </p>
+        </Card>
+
+        <Card className="overflow-hidden p-0">
+          <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-4">
+            <div className="flex items-center gap-2">
+              <ClipboardCheck className="h-3.5 w-3.5 text-electric-400" />
+              <h2 className="font-display text-sm font-semibold text-white">Attendance log</h2>
             </div>
-          </Card>
-
-          <PanelSection label="Identity" icon={ScanFace} tone="info">
-            {!primary ? (
-              <p className="text-xs text-white/35">No person in frame.</p>
-            ) : primary.identity.status === 'verified' ? (
-              <div className="space-y-2">
-                <div className="text-[10px] font-semibold tracking-[0.16em] text-emerald-300">EMPLOYEE RECOGNISED</div>
-                <div className="font-display text-lg font-semibold text-white">
-                  {primary.identity.employee.full_name.toUpperCase()}
-                </div>
-                <div className="space-y-1 text-xs text-white/60">
-                  <Row k="Employee ID" v={primary.identity.employee.employee_number} />
-                  <Row k="Department" v={primary.identity.employee.department} />
-                  <Row k="Role" v={primary.identity.employee.job_title || '—'} />
-                  <Row k="Status" v="VERIFIED" tone="text-emerald-300" />
-                  <Row k="Similarity" v={primary.identity.score?.toFixed(3)} mono />
-                </div>
-                <p className="text-[10px] leading-relaxed text-white/35">
-                  Similarity score is a distance measure against the stored template — not a probability of identity.
-                </p>
-              </div>
-            ) : notVerified(primary.identity) ? (
-              <div>
-                <div className="text-[10px] font-semibold tracking-[0.16em] text-amber-300">UNKNOWN PERSON</div>
-                <div className="mt-1 font-display text-lg font-semibold text-white/80">NOT VERIFIED</div>
-                <p className="mt-1 text-xs text-white/45">
-                  No enrolled template matched above the threshold. RADA will not guess an identity.
-                </p>
-                <div className="mt-2 text-[11px] text-white/40">
-                  Best similarity: {primary.identity.score != null ? primary.identity.score.toFixed(3) : '—'}
-                </div>
-              </div>
-            ) : (
-              <p className="text-xs text-white/35">Analysing…</p>
-            )}
-          </PanelSection>
-
-          <PanelSection label="Body position" icon={Footprints} tone="info">
-            {primary ? (
-              <>
-                <div className="font-display text-lg font-semibold text-white">{primary.activity}</div>
-                <div className="mt-1 text-xs text-white/45">confidence {(primary.activityConfidence * 100).toFixed(0)}%</div>
-                <div className="mt-2">
-                  <Bar value={primary.activityConfidence} />
-                </div>
-              </>
-            ) : (
-              <p className="text-xs text-white/35">No data.</p>
-            )}
-          </PanelSection>
-
-          <PanelSection label="Movement" icon={Users} tone="info">
-            {primary ? (
-              <>
-                <div className="font-display text-lg font-semibold text-white">{primary.movement}</div>
-                <div className="mt-1 text-xs text-white/45">confidence {(primary.movementConfidence * 100).toFixed(0)}%</div>
-              </>
-            ) : (
-              <p className="text-xs text-white/35">No data.</p>
-            )}
-          </PanelSection>
-
-          <PanelSection label="Gesture" icon={Hand} tone="violet">
-            {!primary ? (
-              <p className="text-xs text-white/35">No data.</p>
-            ) : gesturer.gesture && gesturer.gesture !== 'None' ? (
-              <div>
-                <div className="font-display text-lg font-semibold text-white">{gesturer.gesture}</div>
-                <div className="mt-1 text-xs text-white/45">
-                  confidence {(gesturer.gestureConfidence * 100).toFixed(0)}%
-                  {gesturer.id !== primary.id
-                    ? ` · person ${String(gesturer.id).padStart(2, '0')}`
-                    : ''}
-                </div>
-              </div>
-            ) : (
-              <div>
-                <div className="font-display text-lg font-semibold text-white/50">None</div>
-                <p className="mt-1 text-xs text-white/35">
-                  Raise an open palm, a fist, a thumbs up or a peace sign.
-                </p>
-              </div>
-            )}
-          </PanelSection>
-
-          <PanelSection label="Prediction" icon={Sparkles} tone="info">
-            {primary?.prediction ? (
-              <div>
-                <div className="font-display text-base font-semibold text-electric-300">
-                  {primary.prediction.label}
-                </div>
-                <div className="mt-1 text-xs text-white/45">
-                  confidence {(primary.prediction.confidence * 100).toFixed(0)}% · prediction, not a confirmed activity
-                </div>
-                <div className="mt-2">
-                  <Bar value={primary.prediction.confidence} />
-                </div>
-              </div>
-            ) : (
-              <p className="text-xs text-white/35">Insufficient motion history for a prediction.</p>
-            )}
-          </PanelSection>
-
-          <div className="grid grid-cols-2 gap-3">
-            <Card className="p-4">
-              <span className="label">Camera status</span>
-              <div className={`mt-2 font-display text-base font-semibold ${active ? 'text-emerald-300' : 'text-white/50'}`}>
-                {active ? 'Active' : 'Inactive'}
-              </div>
-            </Card>
-            <Card className="p-4">
-              <span className="label">AI status</span>
-              <div
-                className={`mt-2 font-display text-base font-semibold ${
-                  status.ai === 'processing'
-                    ? 'text-electric-300'
-                    : status.ai === 'error'
-                      ? 'text-red-300'
-                      : 'text-white/50'
-                }`}
-              >
-                {status.ai === 'processing' ? 'Processing' : status.ai === 'error' ? 'Error' : status.ai === 'ready' ? 'Ready' : 'Idle'}
-              </div>
-            </Card>
+            <Link to="/attendance" className="text-xs text-electric-300 transition hover:text-electric-200">
+              View all →
+            </Link>
           </div>
-
-          {status.ai === 'error' || engineError ? (
-            <Notice tone="danger">
-              <AlertTriangle className="mr-1 inline h-3.5 w-3.5" />
-              {engineError || 'The vision pipeline reported an error.'}
-            </Notice>
-          ) : null}
-        </div>
+          <div className="max-h-[34vh] overflow-auto px-5 py-2">
+            {log.length === 0 ? (
+              <p className="py-6 text-center text-xs text-white/35">
+                {unknownInFrame
+                  ? 'No attendance events yet. Clock-ins appear when an entrance camera recognises an employee.'
+                  : 'Start the cameras to begin recording attendance.'}
+              </p>
+            ) : (
+              log.map((e) => (
+                <div
+                  key={e.id}
+                  className="flex items-center justify-between gap-3 border-b border-white/[0.05] py-2.5 last:border-0"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate text-sm text-white/85">
+                      {e.employee?.full_name ?? e.cameraName ?? '—'}
+                    </div>
+                    <div className="text-[11px] text-white/40">
+                      {e.action === 'clock_in'
+                        ? `Clock-in${e.lateMinutes > 0 ? ` · ${e.lateMinutes} min late` : ''}`
+                        : e.action === 'clock_out'
+                          ? `Clock-out · ${e.totalMinutes ?? 0} min`
+                          : `Role set to ${e.camera_role}`}
+                    </div>
+                  </div>
+                  <span className="shrink-0 text-xs tabular-nums text-white/50">{hhmm12(e.at)}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </Card>
       </div>
+
+      <p className="mt-4 max-w-3xl text-[11px] leading-relaxed text-white/35">
+        Attendance is only written by an entrance or exit camera that recognises an enrolled employee who has granted
+        consent. A person leaving the frame never closes a session.
+      </p>
     </div>
-  );
-}
-
-function Row({ k, v, tone = 'text-white/80', mono }) {
-  return (
-    <div className="flex items-center justify-between">
-      <span className="text-white/40">{k}</span>
-      <span className={`${tone} ${mono ? 'font-mono' : ''}`}>{v ?? '—'}</span>
-    </div>
-  );
-}
-
-function ModelBadge({ state }) {
-  if (state === 'ready') return <Badge tone="success">ready</Badge>;
-  if (state === 'loading') return <Badge tone="info">loading</Badge>;
-  if (state === 'error') return <Badge tone="danger">error</Badge>;
-  return <Badge>idle</Badge>;
-}
-
-function PanelSection({ label, icon: Icon, tone = 'info', children }) {
-  return (
-    <Card className="p-4">
-      <div className="mb-2 flex items-center gap-2">
-        <Icon className={`h-3.5 w-3.5 ${tone === 'violet' ? 'text-violet-400' : 'text-electric-400'}`} />
-        <span className="label">{label}</span>
-      </div>
-      {children}
-    </Card>
   );
 }

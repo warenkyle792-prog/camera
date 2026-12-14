@@ -124,6 +124,42 @@ export function uploadJson(path, body, onProgress) {
   });
 }
 
+/**
+ * Fetch an authenticated export endpoint (CSV or Excel) and save the response
+ * as a file. `fetch` must be used rather than a plain link so the bearer token
+ * is attached — export links are not public.
+ */
+export async function downloadFile(path, filename) {
+  const token = getToken();
+  let res;
+  try {
+    res = await fetch(`/api${path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+  } catch {
+    throw new ApiError('Cannot reach the RADA API server.', 0, 'network_error');
+  }
+  if (!res.ok) {
+    let message = `Export failed (${res.status}).`;
+    try {
+      const data = await res.json();
+      message = data?.error?.message || message;
+    } catch {
+      /* non-JSON error body — keep the status message */
+    }
+    throw new ApiError(message, res.status);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 /** Convert a Drive-style file download into a browser download. */
 export function triggerCsvDownload(csv, filename) {
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });

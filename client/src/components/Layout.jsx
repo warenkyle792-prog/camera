@@ -1,14 +1,9 @@
-import { NavLink, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
   ScanFace,
   Users,
-  UserPlus,
-  Fingerprint,
-  Activity,
-  TrendingUp,
-  History,
-  Video,
+  CalendarClock,
+  ClipboardCheck,
   FileBarChart2,
   Settings as SettingsIcon,
   LogOut,
@@ -17,15 +12,11 @@ import {
 import { useAuth } from '../lib/auth.jsx';
 
 const NAV = [
-  { to: '/', label: 'Overview', icon: LayoutDashboard, end: true },
-  { to: '/live', label: 'Live Vision', icon: ScanFace },
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/employees', label: 'Employees', icon: Users },
-  { to: '/register', label: 'Registration', icon: UserPlus },
-  { to: '/enrolment', label: 'Face Enrolment', icon: Fingerprint },
-  { to: '/activity', label: 'Activity Monitoring', icon: Activity },
-  { to: '/predictions', label: 'Movement Predictions', icon: TrendingUp },
-  { to: '/history', label: 'Recognition History', icon: History },
-  { to: '/cameras', label: 'Cameras', icon: Video },
+  { to: '/live', label: 'Live Camera', icon: ScanFace },
+  { to: '/shifts', label: 'Shifts', icon: CalendarClock },
+  { to: '/attendance', label: 'Attendance', icon: ClipboardCheck },
   { to: '/reports', label: 'Reports', icon: FileBarChart2 },
   { to: '/settings', label: 'Settings', icon: SettingsIcon },
 ];

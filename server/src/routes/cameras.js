@@ -17,6 +17,7 @@ const createSchema = z.object({
   height: z.number().int().min(120).max(2160).default(480),
   fps: z.number().int().min(1).max(60).default(15),
   status: z.enum(['active', 'inactive', 'error']).default('inactive'),
+  camera_role: z.enum(['entrance', 'exit', 'general']).default('general'),
 });
 
 const patchSchema = createSchema.partial();

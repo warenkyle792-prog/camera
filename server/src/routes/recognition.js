@@ -4,6 +4,7 @@ import { supabase, must } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { validate } from '../middleware/validate.js';
 import { decryptTemplate, cosineSimilarity } from '../lib/crypto.js';
+import { applyAttendanceEvent, loadAttendanceSettings, resetAttendanceCooldowns } from '../lib/attendance.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -19,6 +20,23 @@ const verifications = new Map();
 const cooldowns = new Map();
 const EVENT_COOLDOWN_MS = 5000;
 const DEFAULT_THRESHOLD = 0.62;
+
+/**
+ * Camera roles change rarely; cache them briefly so a face arriving every
+ * 1.5 s does not turn into a database round-trip.
+ */
+const roleCache = new Map(); // cameraId -> { role, at }
+const ROLE_TTL_MS = 15_000;
+
+async function cameraRole(cameraId) {
+  if (!cameraId) return 'general';
+  const hit = roleCache.get(cameraId);
+  if (hit && Date.now() - hit.at < ROLE_TTL_MS) return hit.role;
+  const rows = await must(supabase.from('cameras').select('camera_role').eq('id', cameraId).limit(1));
+  const role = rows[0]?.camera_role ?? 'general';
+  roleCache.set(cameraId, { role, at: Date.now() });
+  return role;
+}
 
 const matchSchema = z.object({
   camera_id: z.string().uuid().optional().nullable(),
@@ -84,6 +102,8 @@ router.post('/match', validate(matchSchema), async (req, res, next) => {
   try {
     const { camera_id, session_id, faces } = req.body;
     const settings = await loadSettings();
+    const attendanceSettings = await loadAttendanceSettings();
+    const role = await cameraRole(camera_id);
     const gallery = await loadGallery();
     const now = Date.now();
 
@@ -138,7 +158,10 @@ router.post('/match', validate(matchSchema), async (req, res, next) => {
       const employee = best.entry.employee;
       const prev = verifications.get(key);
       const samePerson = prev?.employeeId === best.entry.employeeId;
-      verifications.set(key, { employeeId: best.entry.employeeId, score: best.score, at: now });
+      // `at` is the FIRST time this track was seen as this person — it is the
+      // start of the recognition confirmation window, not a refresh counter.
+      const firstSeenAt = samePerson ? prev.at : now;
+      verifications.set(key, { employeeId: best.entry.employeeId, score: best.score, at: firstSeenAt });
 
       const cdKey = `verified:${best.entry.employeeId}:${camera_id ?? 'none'}`;
       const withinCooldown = cooldowns.has(cdKey) && now - cooldowns.get(cdKey) < settings.cooldownMs;
@@ -156,11 +179,38 @@ router.post('/match', validate(matchSchema), async (req, res, next) => {
         });
       }
 
+      // --- attendance ------------------------------------------------------
+      // The face must be held continuously for `attendance.confirm_ms` before
+      // an entrance/exit camera may act on it. Nothing fires on disappearance.
+      let attendance = null;
+      if (role === 'entrance' || role === 'exit') {
+        const held = now - firstSeenAt;
+        if (held >= attendanceSettings.confirmMs) {
+          attendance = await applyAttendanceEvent({
+            employeeId: best.entry.employeeId,
+            cameraRole: role,
+            cameraId: camera_id ?? null,
+            confidence: Number(best.score.toFixed(4)),
+            source: 'camera',
+            now,
+          });
+        } else {
+          attendance = {
+            action: 'none',
+            reason: 'confirming',
+            attendance: null,
+            remaining_ms: attendanceSettings.confirmMs - held,
+          };
+        }
+      }
+
       results.push({
         track_id: face.track_id,
         status: 'verified',
         score: Number(best.score.toFixed(4)),
         threshold: settings.threshold,
+        camera_role: role,
+        attendance,
         employee: {
           id: employee.id,
           employee_number: employee.employee_number,
@@ -192,6 +242,8 @@ router.post('/match', validate(matchSchema), async (req, res, next) => {
 router.post('/reset', (req, res) => {
   verifications.clear();
   cooldowns.clear();
+  resetAttendanceCooldowns();
+  roleCache.clear();
   res.json({ ok: true });
 });
 
