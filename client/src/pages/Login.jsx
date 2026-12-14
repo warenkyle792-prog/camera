@@ -61,8 +61,8 @@ export default function Login() {
             </div>
           </div>
           <p className="mt-6 max-w-md text-sm leading-relaxed text-white/50">
-            Facial recognition, body-position analysis, gesture detection and short-horizon movement prediction,
-            processed on this machine against your own Supabase employee database. No frames leave your deployment.
+            Facial recognition, shift management and attendance reporting, processed on this machine against your
+            own Supabase employee database. No frames leave your deployment.
           </p>
         </div>
 

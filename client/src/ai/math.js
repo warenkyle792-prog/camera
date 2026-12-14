@@ -140,38 +140,3 @@ export function slope(values) {
   }
   return den === 0 ? 0 : num / den;
 }
-
-export const ACTIVITIES = [
-  'Standing',
-  'Sitting',
-  'Walking',
-  'Running',
-  'Bending',
-  'Leaning',
-  'Turning',
-  'Raising a hand',
-  'Waving',
-  'Crouching',
-  'Stationary',
-];
-
-export const MOVEMENTS = [
-  'Stationary',
-  'Approaching camera',
-  'Moving away from camera',
-  'Moving across frame',
-  'Entering view',
-  'Leaving camera view',
-];
-
-export const GESTURES = [
-  'Open palm',
-  'Closed fist',
-  'Thumbs up',
-  'Thumbs down',
-  'Peace sign',
-  'Pointing',
-  'Waving',
-  'Raised hand',
-  'None',
-];

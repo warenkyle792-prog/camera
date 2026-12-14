@@ -88,7 +88,7 @@ export default function Layout({ children }) {
             </div>
             <div>
               <div className="font-display text-[13px] font-semibold tracking-[0.2em] text-white">RADA AI VISION</div>
-              <div className="text-[9px] font-medium tracking-[0.3em] text-white/35">SEE. RECOGNISE. UNDERSTAND.</div>
+              <div className="text-[9px] font-medium tracking-[0.3em] text-white/35">RECOGNISE. RECORD. MANAGE.</div>
             </div>
           </div>
           <div className="flex items-center gap-3 text-[11px] text-white/40">
