@@ -41,6 +41,7 @@ class PhoneLink {
     this.remoteStream = null;
     this.pc = null;
     this.cursor = 0;
+    this.tickInFlight = false;
     this.pendingRemoteIce = [];
     this.pollTimer = null;
     this.countdownTimer = null;
@@ -186,28 +187,40 @@ class PhoneLink {
   }
 
   async tick() {
-    if (!this.session?.id) {
-      await this.refresh();
-      if (!this.session?.id) return;
-      if (!this.pollTimer) this.startPolling();
-    }
-    if (this.session.status === 'ended') {
-      this.stopPolling();
-      return;
-    }
+    // setInterval does not wait for an async callback, and startPolling() fires
+    // an immediate tick whenever the cadence changes (emit() does that on every
+    // status change). Two ticks in flight would fetch with the SAME `after`
+    // cursor, both receive the same offer, and the laptop would answer twice —
+    // the phone then applies the second answer to a connection already back in
+    // `stable` and throws "Called in wrong state: stable".
+    if (this.tickInFlight) return;
+    this.tickInFlight = true;
     try {
-      const res = await api.get(
-        `/phone/signal?session_id=${encodeURIComponent(this.session.id)}&after=${this.cursor}`
-      );
-      this.cursor = res.cursor ?? this.cursor;
-      for (const msg of res.messages ?? []) await this.handleSignal(msg);
-    } catch (err) {
-      if (err.status === 401 || err.status === 410) {
-        this.status = 'ended';
-        this.stopPolling();
-        this.emit();
+      if (!this.session?.id) {
+        await this.refresh();
+        if (!this.session?.id) return;
+        if (!this.pollTimer) this.startPolling();
       }
-      // transient network errors: keep polling, the next tick retries
+      if (this.session.status === 'ended') {
+        this.stopPolling();
+        return;
+      }
+      try {
+        const res = await api.get(
+          `/phone/signal?session_id=${encodeURIComponent(this.session.id)}&after=${this.cursor}`
+        );
+        this.cursor = res.cursor ?? this.cursor;
+        for (const msg of res.messages ?? []) await this.handleSignal(msg);
+      } catch (err) {
+        if (err.status === 401 || err.status === 410) {
+          this.status = 'ended';
+          this.stopPolling();
+          this.emit();
+        }
+        // transient network errors: keep polling, the next tick retries
+      }
+    } finally {
+      this.tickInFlight = false;
     }
   }
 
@@ -228,6 +241,9 @@ class PhoneLink {
       return;
     }
     if (msg.kind === 'answer' && this.pc) {
+      // Only ever apply an answer while we are waiting for one; a duplicate
+      // arriving after negotiation finished would throw "wrong state: stable".
+      if (this.pc.signalingState !== 'have-local-offer') return;
       try {
         await this.pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
         await this.flushPendingIce();
@@ -270,6 +286,11 @@ class PhoneLink {
 
   async acceptOffer(payload) {
     if (this.connecting) return;
+    // The same offer delivered twice (overlapping poll): we have already set it
+    // as our remote description and answered it. Renegotiating here would tear
+    // down a healthy peer and send the phone a SECOND answer, which it cannot
+    // apply — its connection is already back in `stable`.
+    if (this.pc && this.pc.remoteDescription?.sdp === payload?.sdp) return;
     this.connecting = true;
     this.status = 'connecting';
     this.error = null;

@@ -58,6 +58,7 @@ export default function Pair() {
   const pcRef = useRef(null);
   const sessionRef = useRef(null);
   const cursorRef = useRef(0);
+  const inflightRef = useRef(false);
   const pendingIceRef = useRef([]);
   const pollRef = useRef(null);
   const hbRef = useRef(null);
@@ -165,6 +166,10 @@ export default function Pair() {
       const pc = pcRef.current;
       if (!pc) return;
       if (msg.kind === 'answer') {
+        // An answer is only valid while our own offer is outstanding. A
+        // duplicate arriving after negotiation completed lands in `stable`,
+        // where setRemoteDescription throws "Called in wrong state: stable".
+        if (pc.signalingState !== 'have-local-offer') return;
         try {
           await pc.setRemoteDescription(new RTCSessionDescription(msg.payload));
           const queued = pendingIceRef.current.splice(0);
@@ -199,8 +204,14 @@ export default function Pair() {
   );
 
   const tick = useCallback(async () => {
+    // setInterval never waits for an async callback, and the cadence effect
+    // rebuilds the interval whenever `link` changes — so two ticks can be in
+    // flight at once. Both would fetch with the same `after` cursor and
+    // re-deliver the same answer. Only ever poll one at a time.
+    if (inflightRef.current) return;
     const s = sessionRef.current;
     if (!s) return;
+    inflightRef.current = true;
     try {
       const res = await api.get(
         `/phone/device/signal?session_id=${encodeURIComponent(s.id)}&after=${cursorRef.current}&session_token=${encodeURIComponent(s.token)}`
@@ -213,6 +224,8 @@ export default function Pair() {
         setPhase('ended');
         setError(err.message);
       }
+    } finally {
+      inflightRef.current = false;
     }
   }, [handle]);
 
